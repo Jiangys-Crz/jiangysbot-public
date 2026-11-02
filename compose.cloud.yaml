@@ -1,0 +1,31 @@
+services:
+  napcat:
+    image: docker.1ms.run/mlikiowa/napcat-docker:latest
+    container_name: napcat
+    restart: unless-stopped
+    volumes:
+      - ./napcat/config:/app/napcat/config
+      - ./napcat/qq:/app/.config/QQ
+      - ./napcat/cache:/app/napcat/cache
+    ports:
+      - "127.0.0.1:6099:6099"
+
+  jiangysbot:
+    build:
+      context: .
+      args:
+        ALPINE_MIRROR: ${ALPINE_MIRROR:-mirrors.aliyun.com}
+    container_name: jiangysbot
+    restart: unless-stopped
+    depends_on:
+      - napcat
+    ports:
+      - "127.0.0.1:3210:3210"
+    volumes:
+      - ./data:/app/data
+    environment:
+      NODE_ENV: production
+      TZ: Asia/Shanghai
+      JIANGYSBOT_SERVER_HOST: 0.0.0.0
+      JIANGYSBOT_NAPCAT_ENDPOINT: ws://napcat:6628
+    init: true

@@ -1,0 +1,122 @@
+import { extractQQ, shanghaiDate, shanghaiTime, weekdayLabel } from './utils.js'
+
+function dateAt(offset = 0) { return shanghaiDate(new Date(Date.now() + offset * 86400000)) }
+function dayAfter(date, days) { const [y, m, d] = String(date).split('-').map(Number); const value = new Date(Date.UTC(y, m - 1, d + days)); return value.toISOString().slice(0, 10) }
+function normalize(text) { return String(text || '').toLowerCase().replace(/\s+/g, '') }
+function weekRange(offset) { const dow = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].indexOf(shanghaiTime().weekday); return { start: dateAt(-(dow < 0 ? 0 : dow) + offset * 7), end: dateAt(-(dow < 0 ? 0 : dow) + offset * 7 + 6) } }
+// offset 周后星期几（1=周一…7=周日）的具体日期：以当前自然周的周一为基准推算。
+function weekdayDate(offset, weekdayNumber) {
+  const dow = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].indexOf(shanghaiTime().weekday)
+  const start = dateAt(-(dow < 0 ? 0 : dow))
+  return dayAfter(start, offset * 7 + weekdayNumber - 1)
+}
+function clockMinutes(value) { const match = String(value || '').match(/^(\d{1,2}):(\d{2})$/); return match && Number(match[1]) * 60 + Number(match[2]) }
+const TABLE = {
+  TodayCourse: { title: '今日课程', kind: 'course', emoji: '📅', unit: '节' }, TomorrowCourse: { title: '明日课程', kind: 'course', emoji: '📅', unit: '节' }, AllCourse: { title: '全部课程', kind: 'course', emoji: '📅', unit: '节' },
+  TodayExams: { title: '今日考试', kind: 'exam', emoji: '📝', unit: '场' }, TomorrowExams: { title: '明日考试', kind: 'exam', emoji: '📝', unit: '场' }, AllExams: { title: '考试安排', kind: 'exam', emoji: '📝', unit: '场' },
+}
+export function detectCourseQuery(text, recentDays = 7) {
+  const t = normalize(text); const exam = /考试|测验/.test(t); const course = /课程|课表|上课|有什么课|什么课|啥课|哪些课|有没有课|有课吗|没课|几节课/.test(t)
+  if (/课程帮助|怎么查课|查询帮助/.test(t)) return { help: true, strict: true }
+  if (/(?:接下来|之后|后面|剩下|剩余|还剩|待上).{0,8}(?:课程|课)|(?:课程|课).{0,8}(?:接下来|之后|后面|剩下|剩余|还剩|待上)/.test(t)) return { api: 'TodayCourse', title: '今日剩余课程', remaining: true, strict: true }
+  // “下节/下下节/下下下节（什么课）”：按“还没开始上课”的顺序取第 1/2/3 节；
+  // 今天的课上完后会跨天顺延到之后有课的日子。
+  if (!exam) {
+    const nextClass = t.match(/^(?:(?:那|那么|再|还有)?)(下{1,3}一?节)(?:课|的课)?[。？！!?？呢啊呀吧]*$/)
+      || t.match(/^(?:(?:那|那么|再|还有)?)(下{1,3}一?节)(?:课|的课)?(?:是|上|上的是|有)?(?:什么课|什么|啥课|啥|哪些课|哪些|有没有课|有课吗|课吗|没课吗|没课|几节课)[。？！!?？呢啊呀吧]*$/)
+    if (nextClass) { const count = (nextClass[1].match(/下/g) || []).length; return { api: 'AllCourse', nextClass: count, title: `${'下'.repeat(count)}节课`, strict: true } }
+  }
+  // 支持“这周有什么课”之后的“下周呢”这类纯时间追问。
+  if (/^(?:下下(?:周|星期|礼拜))(?:呢|有吗|怎么样)?$/.test(t)) return { api: 'AllCourse', range: weekRange(2), title: '下下周课程', weeklySchedule: true, strict: true }
+  if (/^(?:下周|下星期|下个星期|下礼拜)(?:呢|有吗|怎么样)?$/.test(t)) return { api: 'AllCourse', range: weekRange(1), title: '下周课程', weeklySchedule: true, strict: true }
+  if (/^(?:这周|本周|这星期|这个星期)(?:呢|有吗|怎么样)?$/.test(t)) { const range = weekRange(0); if (range.start < dateAt()) range.start = dateAt(); return { api: 'AllCourse', range, title: '本周课程', weeklySchedule: true, strict: true } }
+  for (const [word, offset, label] of [['大后天', 3, '大后天'], ['后天', 2, '后天']]) if (t.includes(word) && (exam || course)) return { api: exam ? 'AllExams' : 'AllCourse', date: dateAt(offset), title: `${label}${exam ? '考试' : '课程'}`, strict: true }
+  if (/明日|明天/.test(t) && (exam || course)) return { api: exam ? 'TomorrowExams' : 'TomorrowCourse', strict: true }
+  if (/今日|今天/.test(t) && (exam || course)) return { api: exam ? 'TodayExams' : 'TodayCourse', strict: true }
+  if (/最近|近期|这几天/.test(t) && (exam || course)) return { api: exam ? 'AllExams' : 'AllCourse', range: { start: dateAt(), end: dateAt(recentDays) }, title: `最近${exam ? '考试' : '课程'}`, strict: true }
+  // 先精确处理“下周六 / 下下周周六 / 这周五”这类按周几的日子，再退回整周判定，
+  // 避免“下下周课程”被“下周”子串误判成下周。
+  const weekDayPhrase = t.match(/(下下|下|这|本)(?:周|星期|礼拜)?(?:的)?(?:周|星期|礼拜)?([一二三四五六日天])/)
+  if (weekDayPhrase && (exam || course)) {
+    const offset = weekDayPhrase[1] === '下下' ? 2 : weekDayPhrase[1] === '下' ? 1 : 0
+    const weekdayNumber = '一二三四五六日天'.indexOf(weekDayPhrase[2]) + 1
+    return { api: exam ? 'AllExams' : 'AllCourse', date: weekdayDate(offset, weekdayNumber), title: `${weekDayPhrase[0]}${exam ? '考试' : '课程'}`, strict: true }
+  }
+  if (/(?:下下(?:周|星期|礼拜))/.test(t) && (exam || course)) return { api: exam ? 'AllExams' : 'AllCourse', range: weekRange(2), title: `下下${exam ? '周考试' : '周课程'}`, weeklySchedule: !exam, strict: true }
+  if (/这周|本周|这星期|这个星期/.test(t) && (exam || course)) { const range = weekRange(0); return { api: exam ? 'AllExams' : 'AllCourse', range, title: `本周${exam ? '考试' : '课程'}`, weeklySchedule: !exam, strict: true } }
+  if (/下周|下星期|下个星期|下礼拜/.test(t) && (exam || course)) return { api: exam ? 'AllExams' : 'AllCourse', range: weekRange(1), title: `下周${exam ? '考试' : '课程'}`, weeklySchedule: !exam, strict: true }
+  const commands = ['TodayCourse', 'TomorrowCourse', 'AllCourse', 'AllExams', 'TodayExams', 'TomorrowExams']; const command = commands.find((c) => t.includes(c.toLowerCase())); if (command) return { api: command, strict: true }
+  if (/所有|全部/.test(t) && exam) return { api: 'AllExams', strict: true }; if (/所有|全部/.test(t) && course) return { api: 'AllCourse', strict: true }
+  if (/课表|有什么课|课程安排/.test(t)) return { api: 'TodayCourse', strict: true }; if (/考试安排|考表/.test(t)) return { api: 'AllExams', strict: true }
+  return null
+}
+function itemDate(item, kind) { return String(kind === 'course' ? item.date || item.course_time || '' : item.exam_time || '').match(/\d{4}-\d{2}-\d{2}/)?.[0] }
+function dash(value) { return value == null || String(value).trim() === '' ? '—' : String(value).trim() }
+// 日期文案统一带上周几：2026-09-07（周一）。无日期时原样返回占位符。
+function dateWithWeekday(value) {
+  const date = dash(value); const week = weekdayLabel(value)
+  return week ? `${date}（${week}）` : date
+}
+// 考试时间文本里的首个日期追加周几，其余内容原样保留。
+function timeWithWeekday(value) {
+  return dash(value).replace(/(\d{4}-\d{2}-\d{2})/, (date) => `${date}（${weekdayLabel(date)}）`)
+}
+
+export class CourseService {
+  constructor(config, logger, store) { this.config = config; this.logger = logger; this.store = store }
+  allowed(userId) { return this.config.value.courses.allowedUsers.map(extractQQ).includes(String(userId)) }
+  help() { return '📚 课程查询使用说明（仅限私聊）\n\n今日课程 / 明日课程 / 所有课程\n今日考试 / 明日考试 / 所有考试\n也可以问“最近/后天/这周/下周有什么课或考试”。\n\n本周、下周或更长范围的课程会按周返回课表图片，单日查询以文字列出。课表数据可在 JiangysBot 控制台的“课表设置”中更新。' }
+  async query(meta, now = new Date()) {
+    const startedAt = Date.now(); const payload = this.store.query(meta.api, now); const base = TABLE[meta.api]; const key = base.kind === 'course' ? 'courses' : 'exams'; let list = Array.isArray(payload[key]) ? payload[key] : []
+    if (meta.date) list = list.filter((item) => itemDate(item, base.kind) === meta.date)
+    if (meta.range) list = list.filter((item) => { const date = itemDate(item, base.kind); return date && date >= meta.range.start && date <= meta.range.end })
+    const currentTime = shanghaiTime(now)
+    if (meta.remaining && base.kind === 'course') {
+      const nowMinutes = currentTime.hour * 60 + currentTime.minute
+      list = list.filter((item) => {
+        const end = clockMinutes(item.end_time || item.start_time)
+        return end != null && end > nowMinutes
+      }).map((item) => {
+        const start = clockMinutes(item.start_time); const end = clockMinutes(item.end_time)
+        return { ...item, status: start != null && start <= nowMinutes && (end == null || end > nowMinutes) ? '正在进行' : '未开始' }
+      })
+    }
+    // 下节/下下节/下下下节：只统计“还没开始上课”的课（已开始或已结束的不算），
+    // 今天的课上完后顺延到之后有课的日子，按 时间+开始时刻 排序取第 N 节。
+    if (meta.nextClass && base.kind === 'course') {
+      const nowMinutes = currentTime.hour * 60 + currentTime.minute
+      const upcoming = list.filter((item) => {
+        const date = itemDate(item, 'course'); const start = clockMinutes(item.start_time)
+        if (!date || start == null) return false
+        if (date < currentTime.date) return false
+        if (date === currentTime.date && start <= nowMinutes) return false
+        return true
+      })
+      meta = { ...meta, upcomingTotal: upcoming.length }
+      const picked = upcoming[Math.max(0, Number(meta.nextClass) - 1)]
+      list = picked ? [picked] : []
+    }
+    this.logger.info('JiangysBot/Course', `local query api=${meta.api} items=${list.length} elapsed=${Date.now() - startedAt}ms`)
+    return { ...payload, [key]: list, _meta: { ...base, ...meta, currentTime: currentTime.text } }
+  }
+  format(payload) {
+    const meta = payload._meta; const list = meta.kind === 'course' ? payload.courses || [] : payload.exams || []; if (!list.length) return `${meta.emoji} ${meta.title || '暂无安排'}：暂无数据。\n如需更新数据，请访问 JiangysBot 控制台的“课表设置”。`
+    const lines = list.map((item, i) => meta.kind === 'course' ? [
+      `${i + 1}. ${dash(item.course_name)}`,
+      `   日期：${dateWithWeekday(item.date)}`,
+      `   时间：${dash(item.start_time)}-${dash(item.end_time)}`,
+      `   教室：${dash(item.room_name)}`,
+      `   老师：${dash(item.teacher_name)}`,
+      item.sourceDate ? `   调休：上 ${item.sourceDate} 的课` : null,
+      item.status ? `   状态：${item.status}` : null,
+    ].filter(Boolean).join('\n') : [
+      `${i + 1}. ${dash(item.course_name)}`,
+      `   时间：${timeWithWeekday(item.exam_time)}`,
+      `   教室：${dash(item.room)}`,
+      `   座位：${dash(item.seat_number)}`,
+      `   校区：${dash(item.campus)}`,
+    ].join('\n'))
+    return `${meta.emoji} ${meta.title}（${list.length} ${meta.unit}）\n\n${lines.join('\n\n')}`
+  }
+  aiPrompt(payload) { return `用户询问${payload._meta.title}。当前系统时间为${payload._meta.currentTime}。数据如下：${JSON.stringify(payload)}\n请用日常说话风格完整列出每条信息。课程列名称、时间、教室、老师；考试列名称、时间、教室、座位、校区。若数据带有“状态”，请如实说明正在进行或未开始；“今日剩余课程”数据已按当前时间过滤，不能补充已结束课程。不要提接口或 JSON。` }
+}

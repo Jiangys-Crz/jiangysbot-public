@@ -1,0 +1,17 @@
+node_modules
+npm-debug.log
+.git
+.DS_Store
+data/*
+!data/.gitkeep
+tests
+napcat
+backups
+Photos
+app/qrcode.png
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx

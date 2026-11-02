@@ -1,0 +1,24 @@
+{
+  "name": "jiangysbot",
+  "version": "2.2.0",
+  "license": "MIT",
+  "private": true,
+  "description": "基于 NapCat 开发的 QQ 机器人与网页管理控制台，使用 OneBot 11 接口",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "token": "node src/admin-token.js",
+    "test": "node --test",
+    "check": "node --check src/server.js && node --check src/bot.js && node --check src/ai.js && node --check src/auth.js && node --check src/admin-token.js && node --check src/knowledge-base.js && node --check src/course-store.js && node --check src/course-crawler.js && node --check src/reminders.js && node --check src/human-delay.js && node --check src/scheduled-tasks.js && node --check src/schedule-image.js && node --check src/schedule-reminders.js && node --check src/weather.js && node --check public/app.js && node --check src/weather-reminders.js && node --check src/memes.js && node --check src/message-images.js && node --check src/group-chat.js && node --check src/store.js && node --check src/utils.js && node --check public/feature-console.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "^0.1.100",
+    "express": "^5.1.0",
+    "ws": "^8.18.3"
+  }
+}
