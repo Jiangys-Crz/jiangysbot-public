@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { JiangysBot } from '../src/bot.js'
+import { defaults } from '../src/config.js'
+import { TrainingPlanService } from '../src/training-plans.js'
+const user='A'.repeat(32), other='B'.repeat(32)
+const at=Date.parse('2026-12-02T07:30:00+08:00')
+const tool=(operation,more={})=>({function:{name:'tasks',arguments:JSON.stringify({operation,...more})}})
+
+async function fixture(t) {
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'tasks-dialog-'))
+  const config={value:structuredClone(defaults)}
+  config.value.bot.privateAllowUsers=[user]
+  config.value.trainingPlans.enabled=true
+  const logger={info(){},warn(){}}
+  const plans=new TrainingPlanService(config,{},logger,{file:path.join(dir,'plans.json'),clock:()=>at})
+  const bot=new JiangysBot(config,{}, {}, logger,{},null,{trainingPlans:plans})
+  bot.reminders.file=path.join(dir,'alarms.json')
+  t.after(async()=>{ clearInterval(plans.timer);clearInterval(bot.reminders.timer); await fs.rm(dir,{recursive:true,force:true}) })
+  const messages=[], inputs=[], routes=[]
+  bot.reply=async(_,m)=>messages.push(m)
+  bot.ai={async complete(msg,o){
+    if (o.tools) { inputs.push(JSON.parse(msg[1].content));return [routes.shift()] }
+    throw new Error('源数据回执')
+  }}
+  const event={message_type:'private',qqOfficial:true,user_id:user,receivedAt:at}
+  const ask=async(text,choice,evt=event)=>{routes.push(choice); await bot.runConversationTools({...evt},text);return messages.at(-1)}
+  const add=(content,clock='08:00',owner=user)=>bot.reminders.add({...event,user_id:owner},{content,dueAt:new Date('2026-12-02T'+clock+':00+08:00')})
+  await add('带借书证')
+  await add('私人物品','10:00',other)
+  const plan=await bot.personalTasks.addPlan(user,{mode:'training',target:'模拟区域赛',planText:'区域赛训练',slots:[{time:'13:30',dayOffset:0,weekdays:[1,3]}]})
+  return {bot,plans,plan,event,ask,add,inputs,messages}
+}
+
+test('统一列表后按显示序号管理，按指定星期调整训练并保留其他日期',async t=>{
+  const {bot,plans,ask,inputs}=await fixture(t)
+  const list=await ask('列出我所有的定时任务',tool('list'))
+  assert.match(list,/带借书证/);assert.match(list,/区域赛训练/)
+  assert.doesNotMatch(list,/私人物品/)
+  await ask('把周三训练推迟半小时',tool('edit',{reference:'训练',when:'推迟半小时',slot:'周三'}))
+  const slots=plans.list()[0].slots
+  assert.deepEqual(slots.map(s=>[s.weekdays,s.time]),[[[1],'13:30'],[[3],'14:00']])
+  assert.equal(inputs[1].tasks.length,2)
+  const updated=await ask('取消第一个',tool('cancel',{reference:'第一个'}))
+  assert.match(updated,/已取消.*带借书证/)
+  assert.equal(bot.reminders.list(user).length,0)
+})
+
+test('同名任务问清后直接答序号，列表过期或并发删除不会误操作新位置',async t=>{
+  const {bot,ask,add}=await fixture(t)
+  await add('带借书证去快递站','09:30')
+  const prompt=await ask('取消带借书证的任务',tool('cancel',{reference:'带借书证'}))
+  assert.match(prompt,/哪一项/)
+  const answer=await ask('第二个',tool('cancel',{reference:'第二个',continuation:true}))
+  assert.match(answer,/快递站/)
+  await add('新任务','09:25')
+  await ask('再取消第二个',tool('cancel',{reference:'第二个'}))
+  assert.ok(bot.reminders.list(user).some(r=>r.content==='新任务'))
+})
+
+test('改内容必须来自用户原话，凌晨调整一次性日期须保留事项并追问',async t=>{
+  const {bot,ask,event}=await fixture(t)
+  const e={...event,receivedAt:Date.parse('2026-12-02T01:30:00+08:00')}
+  const question=await ask('帮我把带借书证改到明天九点',tool('edit',{reference:'带借书证',when:'明天九点'}),e)
+  assert.match(question,/今天.*明天/)
+  assert.equal(bot.reminders.list(user)[0].dueAt,'2026-12-02T00:00:00.000Z')
+  await ask('今天',tool('edit',{continuation:true,when:'今天'}),e)
+  assert.equal(bot.reminders.list(user)[0].dueAt,'2026-12-02T01:00:00.000Z')
+  await ask('把带借书证改成取包裹',tool('edit',{reference:'带借书证',content:'付货款'}))
+  assert.equal(bot.reminders.list(user)[0].content,'带借书证')
+})
+
+test('早上或晚上只是时段，误选编辑工具不能改写旧任务；明确早晚多久仍可改期',async t=>{
+  const {bot,ask}=await fixture(t)
+  const task=bot.reminders.list(user)[0]
+  for(const period of ['晚上','早上']) {
+    await ask('提醒我'+period+'九点去展厅',tool('edit',{reference:'带借书证',when:period+'九点'}))
+    assert.equal(bot.reminders.list(user)[0].dueAt,task.dueAt)
+    assert.equal(bot.taskDialog.pending.size,0)
+  }
+  await ask('带借书证那个提醒晚半小时',tool('edit',{reference:'带借书证',when:'晚半小时'}))
+  assert.equal(bot.reminders.list(user)[0].dueAt,'2026-12-02T00:30:00.000Z')
+  await ask('带借书证比原来早十五分钟',tool('edit',{reference:'带借书证',when:'早十五分钟'}))
+  assert.equal(bot.reminders.list(user)[0].dueAt,'2026-12-02T00:15:00.000Z')
+})
+
+test('Ruby 与展厅的提醒同一时间，带空格和全角数字的改期只影响点名的 Ruby',async t=>{
+  const {bot,ask,add}=await fixture(t)
+  const room=await add('去展厅','19:20')
+  const ruby=await add('做 Ruby 实验','19:20')
+  await ask('把 Ｒｕｂｙ 实验改到今晚 ２０：１０',tool('edit',{reference:'Ruby实验',when:'今晚20:10'}))
+  const due=id=>bot.reminders.list(user).find(r=>r.id===id).dueAt
+  assert.equal(due(ruby.id),'2026-12-02T12:10:00.000Z')
+  assert.equal(due(room.id),'2026-12-02T11:20:00.000Z')
+  await ask('把 Ruby 实验改到今晚 21:30',tool('edit',{reference:'Ruby实验',when:'1:30'}))
+  assert.equal(due(ruby.id),'2026-12-02T12:10:00.000Z')
+  assert.equal(due(room.id),'2026-12-02T11:20:00.000Z')
+})
+
+test('暂停和恢复通过统一任务目录管理，群聊没有个人任务工具',async t=>{
+  const {bot,ask,inputs,event}=await fixture(t)
+  await ask('先暂停带借书证',tool('pause',{reference:'带借书证'}))
+  assert.equal(bot.reminders.list(user)[0].paused,true)
+  assert.match(await ask('给我看看有哪些定时任务',tool('list')),/已暂停/)
+  await ask('恢复带借书证',tool('resume',{reference:'带借书证'}))
+  assert.ok(!bot.reminders.list(user)[0].paused)
+  await ask('有哪些定时任务',{function:{name:'conversation',arguments:'{}'}},{...event,message_type:'group',group_id:'g'})
+  assert.equal(inputs.at(-1).tasks,undefined)
+})
+
+test('取消周三训练只移除周三时段，周一的同一项训练继续',async t=>{
+  const {bot,plans,ask}=await fixture(t)
+  await ask('取消周三训练',tool('cancel',{reference:'周三训练',slot:'周三'}))
+  assert.equal(bot.personalTasks.list(user).filter(r=>r.kind==='plan').length,1)
+  assert.deepEqual(plans.list()[0].slots.map(s=>[s.time,s.weekdays]),[['13:30',[1]]])
+})
+
+test('原有单次事项可通过对话改为每天或每周，保留任务身份',async t=>{
+  const {ask,bot}=await fixture(t)
+  const before=bot.reminders.list(user)[0]
+  await ask('带借书证，改成每天早晨八点',tool('edit',{reference:'带借书证',when:'每天早晨八点'}))
+  assert.equal(bot.reminders.list(user)[0].recurrence.kind,'daily')
+  await ask('带借书证改到每周一、三早上九点',tool('edit',{reference:'带借书证',when:'每周一、三早上九点'}))
+  const current=bot.reminders.list(user)[0]
+  assert.equal(current.id,before.id)
+  assert.deepEqual(current.recurrence.weekdays,[1,3])
+  assert.equal(current.recurrence.hour,9)
+})
+
+test('时间范围和事项关键词独立，今天的概览不继承旧话题或旧序号',async t=>{
+  const {ask,bot,event,add}=await fixture(t)
+  await add('去展厅整理展板','19:20')
+  await bot.reminders.add(event,{content:'去展厅检查机器',dueAt:new Date('2026-12-03T18:00:00+08:00')})
+  const named=await ask('展厅整理展板呢？',tool('list',{reference:'展厅整理展板'}))
+  assert.match(named,/去展厅整理展板/);assert.doesNotMatch(named,/带借书证/)
+  for(const extra of [{reference:'今天'},{reference:'任务'},{reference:'展厅整理展板'},{}]) {
+    const all=await ask('今天还有什么任务',tool('list',extra))
+    assert.match(all,/去展厅整理展板/);assert.match(all,/带借书证/)
+    assert.doesNotMatch(all,/去展厅检查机器|私人物品/)
+  }
+  const namedTomorrow=await ask('明天和展厅相关的任务有哪些？',tool('list',{reference:'展厅',dateScope:'明天'}))
+  assert.match(namedTomorrow,/去展厅检查机器/)
+  assert.doesNotMatch(namedTomorrow,/去展厅整理展板|带借书证/)
+  const tonight=await ask('今晚还有哪些提醒？',tool('list',{dateScope:'今晚'}))
+  assert.match(tonight,/去展厅整理展板/)
+  assert.doesNotMatch(tonight,/去展厅检查机器|带借书证/)
+  const following=await ask('后天的任务呢',tool('list',{dateScope:'今天'}))
+  assert.match(following,/后天没有/)
+})

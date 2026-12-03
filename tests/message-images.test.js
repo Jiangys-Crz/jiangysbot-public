@@ -19,7 +19,7 @@ test('OneBot数组和CQ字符串均可提取图片、商城表情及内置表情
 function botFixture() {
   const config = { value: structuredClone(defaults) }
   config.value.favorability.enabled = false; config.value.reminders.enabled = false; config.value.courses.enabled = false; config.value.weather.enabled = false
-  config.value.bot.privateAllowUsers = ['12345']; config.value.napcat.selfId = '99999'
+  config.value.bot.privateAllowUsers = ['12345']; config.value.napcat = { selfId: '99999' }
   const seen = { images: 0, chats: [], replies: [], contexts: [], conversations: [] }
   const store = { increment: async () => {}, addContext(_event, _role, content) { seen.contexts.push(content) }, appendConversation: async (_event, _role, content) => { seen.conversations.push(content) }, remember: async () => {}, getUser: async () => ({ usage: 0 }) }
   const bot = new JiangysBot(config, store, {}, logger, {})

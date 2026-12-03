@@ -1,0 +1,675 @@
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { SendPacer } from './human-delay.js'
+import { chineseNumber } from './reminders.js'
+import { DATA_DIR, extractQQ, isQQOpenId, readJson, shanghaiDate, shanghaiTime, textToList, weekdayLabel, writeJson } from './utils.js'
+
+const HISTORY_SIZE = 30
+const TOPIC = 'JiangysBot/Training'
+const DAY_MS = 86_400_000
+const PLAN_HISTORY_DAYS = 30
+const PLAN_HORIZON_DAYS = 365
+const MAX_PLAN_LENGTH = 16_000
+const MODES = new Set(['training', 'headlines', 'research', 'general'])
+
+function cleanText(value, maxLength) {
+  return typeof value === 'string' ? [...value.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').trim()].slice(0, maxLength).join('') : ''
+}
+
+function invalid(message) { return Object.assign(new Error(message), { status: 400 }) }
+
+function normalizeSlot(slot) {
+  const match = (typeof slot?.time === 'string' ? slot.time.trim() : '').match(/^([01]?\d|2[0-3]):([0-5]\d)$/)
+  if (!match) throw invalid('请填写提醒的北京时间，例如 20:30。')
+  const dayOffset = slot.dayOffset ?? 0
+  if (dayOffset !== 0 && dayOffset !== 1) throw invalid('请选择当天或次日作为计划日期。')
+  if (slot.weekdays != null && (!Array.isArray(slot.weekdays) || slot.weekdays.some(day => !Number.isInteger(day) || day < 1 || day > 7))) {
+    throw invalid('提醒星期需为周一至周日。')
+  }
+  const time = `${match[1].padStart(2, '0')}:${match[2]}`
+  const weekdays = [...new Set(slot.weekdays)].sort((a, b) => a - b)
+  return weekdays.length && weekdays.length < 7 ? { time, dayOffset, weekdays } : { time, dayOffset }
+}
+
+export function trainingPlanInput(input) {
+  const rawSlots = input?.slots ?? [{ time: input?.time }]
+  if (!Array.isArray(rawSlots) || !rawSlots.length || rawSlots.length > 24) throw invalid('请提供 1 至 24 个提醒时段。')
+  const slots = rawSlots.map(normalizeSlot).sort((a, b) => a.time.localeCompare(b.time))
+  const target = cleanText(input?.target, 2000)
+  if (!target) throw invalid('请填写计划目标。')
+  const mode = input.mode ?? 'training'
+  if (!MODES.has(mode)) throw invalid('无效的计划类型。')
+  const platform = String(input.platform || 'auto').trim().toLowerCase()
+  if (!['codeforces', 'cf', 'codeforces-only', 'qoj', 'icpc', 'ccpc', 'auto'].includes(platform)) throw invalid('请选择 Codeforces、QOJ 或已有的赛事筛选。')
+  return {
+    time: slots[0].time, slots, mode, target,
+    platform: platform === 'cf' ? 'codeforces' : platform,
+    difficulty: cleanText(input.difficulty, 40).replace(/\s+/g, ' '),
+    planText: cleanText(input.planText, 800).replace(/(?:https?:\/\/|www\.)[^\s<>]+/gi, '').trim(),
+  }
+}
+
+const validTaskId = id => typeof id === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)
+function planKey(userId, mode, taskId) {
+  if (!taskId) return mode === 'training' ? userId : `${userId}:${mode}`
+  if (!validTaskId(taskId)) throw invalid('无效的定时任务标识。')
+  return `${userId}:${mode}:${taskId}`
+}
+function slotKey(slot) { return `${slot.time}/${slot.dayOffset}` }
+
+function offsetDate(date, days) {
+  return new Date(Date.parse(date + 'T00:00:00Z') + days * DAY_MS).toISOString().slice(0, 10)
+}
+
+// The dated body is shared by the evening preview and the morning notification.
+// Only the heading depends on when the reader actually receives it.
+export function trainingMessageForDate(text, target, delivery) {
+  const heading = target + ' ' + weekdayLabel(target)
+  if (!text?.startsWith(heading)) return text
+  const relative = target === delivery ? '今天' : target === offsetDate(delivery, 1) ? '明天' : ''
+  const calendar = Number(target.slice(5,7)) + '月' + Number(target.slice(8)) + '日，' + weekdayLabel(target)
+  return (relative ? relative + '（' + calendar + '）' : heading) + text.slice(heading.length)
+}
+
+function validDate(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    Number.isFinite(Date.parse(value + 'T00:00:00Z')) && offsetDate(value, 0) === value
+}
+
+function planResult(output) {
+  const text = (typeof output === 'string' ? output : output?.text)?.trim()
+  if (!text || text.length > MAX_PLAN_LENGTH) throw new Error('生成的计划为空或超出长度限制')
+  const urls = [...new Set([...linkedUrls(text), ...(Array.isArray(output?.urls) ? output.urls : [])])]
+    .filter(url => typeof url === 'string' && /^https?:\/\//i.test(url) && url.length <= 2048 && URL.canParse(url)).slice(0, HISTORY_SIZE)
+  const brief = output?.briefVersion === 2 && typeof output?.brief === 'string' && output.brief.trim() && output.brief.length <= MAX_PLAN_LENGTH &&
+    linkedUrls(output.brief).every(url=>urls.includes(url)) ? output.brief : ''
+  return { text, urls, ...(brief && {brief,briefVersion:2}) }
+}
+
+function matchesWeekday(slot, date) {
+  return !slot.weekdays || slot.weekdays.includes(new Date(date + 'T00:00:00Z').getUTCDay() || 7)
+}
+
+function firstDeliveryDate(slots, now) {
+  for (let offset = 0; offset <= 7; offset++) {
+    const day = offsetDate(now.date, offset)
+    if (slots.some(slot => matchesWeekday(slot, day) && (offset > 0 || now.time <= slot.time))) return day
+  }
+  throw invalid('没有可用的提醒日期。')
+}
+
+function linkedUrls(text) {
+  return (text.match(/https?:\/\/[^\s<>"'）)，。！？、\])]+/gi) || []).filter(url => URL.canParse(url))
+}
+
+// Stable local translations for competition names. Unknown places retain
+// their official spelling rather than trusting a guessed translation.
+const contestCities = Object.entries({
+  Beijing:'北京',Shanghai:'上海',Shenyang:'沈阳',Nanjing:'南京',Nanchang:'南昌',Chengdu:'成都',
+  Hangzhou:'杭州',Harbin:'哈尔滨',Qingdao:'青岛',Jinan:'济南',Xian:'西安',"Xi'an":'西安',
+  Kunming:'昆明',Wuhan:'武汉',Chongqing:'重庆',Changchun:'长春',Guilin:'桂林',Weihai:'威海',
+  Jinhua:'金华',Hefei:'合肥',Xiamen:'厦门',Guangzhou:'广州',Shenzhen:'深圳',Zhengzhou:'郑州',
+  Suzhou:'苏州',Ningbo:'宁波',Jiangsu:'江苏',Heilongjiang:'黑龙江',Tianjin:'天津',Qinhuangdao:'秦皇岛',
+})
+function compactTitle(title) {
+  const family=title.match(/\b(ICPC|CCPC)\b/i)?.[1].toUpperCase()
+  const city=contestCities.find(([en,zh])=>title.toLowerCase().includes(en.toLowerCase()) || title.includes(zh))?.[1]
+  const kind=/invitational|邀请赛/i.test(title) ? '邀请赛' : /regional|区域赛/i.test(title) ? '区域赛' : ''
+  if(family && city && kind) return [title.match(/\b20\d{2}\b/)?.[0],city,family,kind].filter(Boolean).join(' ')
+  return title.replace(/\s*\((?:The )?\d+(?:st|nd|rd|th) Universal Cup[^)]*\)/i,'').trim()
+}
+
+const clockRange = /(?:[01]?\d|2[0-3])[:：][0-5]\d\s*[-–—~～到至]\s*(?:[01]?\d|2[0-3])[:：][0-5]\d/u
+const duration = /(?:\d+(?:\s*[-–—~～到至]\s*\d+)?|半|[一两二三四五六七八九十]+)\s*(?:小时|分钟)/u
+const noticeOrNextDay = /推送|提醒|通知|次日.{0,10}计划|明天.{0,10}计划|候选|不编造|标题明确|完成标准/u
+const onlyUrl = s=>typeof s==='string' && /^https?:\/\/[^\s]+$/i.test(s) && URL.canParse(s)
+
+function savedPresentation(text, day) {
+  const links = [], prose=[]
+  const lines=text.split(/\r?\n/).map(line=>line.trim()).filter(Boolean)
+  let numbered=false
+  for(let i=0;i<lines.length;i++){
+    const line=lines[i], label=line.match(/^\[(\d+)\]\s*(.+)$/u)
+    const titled=label || (line.length<=200 && !/[。！？]/u.test(line) && !onlyUrl(line))
+    if((titled && onlyUrl(lines[i+1])) || onlyUrl(line)){
+      const title=onlyUrl(line) ? '' : label?.[2] || line
+      const urls=onlyUrl(line) ? [line] : []
+      while(onlyUrl(lines[i+1])) urls.push(lines[++i])
+      const url=urls.find(item=>!new URL(item).pathname.endsWith('/virtual')) || urls[0]
+      const lead=prose.at(-1) || ''
+      const backup=/^(?:备选|备用|如果|若|要是).{0,60}(?:[：:]|这场[。.]|这题[。.])$/u.test(lead)
+      if(backup) prose.pop()
+      if(label) numbered=true
+      links.push({title:title || new URL(url).hostname,url,id:label?.[1],backup,condition:backup?lead:''})
+      continue
+    }
+    const plain=line.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gu,(original,title,url)=>{
+      if(!URL.canParse(url)) return original
+      links.push({title,url})
+      return title
+    })
+    prose.push(plain)
+  }
+  const body=prose.join('\n')
+  // Newly generated mobile plans already have dated headings and clean link
+  // blocks. Their long English source labels do not count as prose.
+  if(!numbered && body.replace(/https?:\/\/\S+/g,'').length<=240) return null
+  const sourceText=body.replace(/https?:\/\/[^\s<>]+/g,'').trim()
+  const clauses=sourceText.split(/[。！？；;\n]/u).map(s=>s.trim()).filter(Boolean)
+  const active=clauses.filter(s=>!noticeOrNextDay.test(s))
+  const chosen=links.filter((item,i)=>links.findIndex(x=>x.url===item.url)===i)
+  const backup=chosen.find(item=>item.backup || (item.id && new RegExp('(?:备选|备用)\\s*\\['+item.id+'\\]').test(body)))
+  const primary=chosen.find(item=>item.id && new RegExp('(?:主选|首选)\\s*\\['+item.id+'\\]').test(body))
+  const practiceOnly=/不(?:打|补打|安排|做|跑)\s*VP|(?:没有|不排)\s*VP/i.test(active[0] || '')
+  const vp=!practiceOnly && (chosen.some(s=>/\/gym\/\d+\/?$/.test(new URL(s.url).pathname)) ||
+    active.some(s=>/(?:进行|打|完成|安排|模拟|做满|固定安排走).{0,10}VP|VP\s*日/i.test(s)))
+  const main=primary || chosen.find(s=>s!==backup) || chosen[0]
+  const alternate=(backup!==main && backup) || chosen.find(s=>s!==main)
+  const sources=vp ? [main,alternate].filter(Boolean) : chosen
+  const conditionText=sourceText+' '+(alternate?.condition || '')
+  const backupCondition=/主(?:场|选).{0,8}(?:进不去|无法进入|无法参赛|打不开|不能进入)/u.test(conditionText) ? '主场进不去时' :
+    /(?:如果|若|如|要是).{0,18}(?:看过|练过|做过)|(?:已经|已)(?:看过|练过)主(?:场|选)/u.test(conditionText) ? '主场已练过时' : ''
+  const ranges=active.filter(s=>clockRange.test(s))
+  const core=ranges.find(s=>vp && /VP|虚拟赛|模拟赛/i.test(s) && !/若|如果|无法|不能|备用|备选/.test(s)) ||
+    ranges.find(s=>!/若|如果|无法|不能|休息|汇总|备选/.test(s))
+  const time=core?.match(clockRange)?.[0] || (!vp && active.find(s=>duration.test(s) && /补题|复盘|练习|训练/.test(s))?.match(duration)?.[0]) || ''
+  const calendar=Number(day.slice(5,7))+'月'+Number(day.slice(8))+'日（'+weekdayLabel(day)+'）'
+  const heading=calendar+(time?' '+time:'')+(vp?'，打场 VP。':'，'+(/补题/.test(sourceText)?'补题。':'训练安排。'))
+  return {heading,sources,sourceText,active,vp,backupCondition}
+}
+
+function validTrainingSummary(message,evidence,page) {
+  if(typeof message!=='string' || !message.trim() || [...message].length>105 ||
+    /https?:|\[\d+\]|\d[:：]\d|推送|提醒|通知|今天|今日|今早|今晚|昨天|昨日|明天|明日|次日|后天|候选|来源|操作流程|开场白|主选|备选|主场|换场|[\r\n]/i.test(message)) return false
+  if(!Array.isArray(evidence) || !evidence.length || evidence.length>12 ||
+    evidence.some(s=>typeof s!=='string' || !s.trim() || !page.sourceText.includes(s))) return false
+  const numeric=s=>s.replace(/[零一两二三四五六七八九十]+(?=\s*(?:道|题|个|分|时|场))/gu,x=>String(chineseNumber(x)))
+  if (page.vp && /(?:\d|[两二三四五六七八九十])\s*(?:小时|分钟|道|条|场)|断点|首次提交时间/.test(message)) return false
+  const numbers=new Set(numeric(evidence.join(' ')).match(/\d+/g)||[])
+  if((numeric(message).match(/\d+/g)||[]).some(n=>!numbers.has(n))) return false
+  return page.vp ? !/不(?:打|做|排)\s*VP|换一场新|改打/i.test(message) : true
+}
+
+// The editor sees the stored plan only. Date, primary time and source links
+// always come from the record. Secondary timings stay in the full version.
+export async function compactSavedTraining(ai,text,day){
+  const page=savedPresentation(text,day)
+  if(!page) return text
+  let message=''
+  try{
+    const secondary=/若.*投入|如果.*连续|硬凑|断点|补足|未过题不足|至少补过|首次提交时间|几道题|条可复用|次日/u
+    const facts=page.active.flatMap(line=>line.split(/[，,]/u)).map(s=>s.trim())
+      .filter(s=>s && s.length<=140 && !(page.vp && secondary.test(s)) && !/\[\d+\]|标题明确|候选|不编造|\d{4}\s*(?:ICPC|CCPC)/i.test(s)).slice(0,32)
+    const tool={type:'function',function:{name:'training_summary',description:'保存对原训练安排的简短自然表述',parameters:{
+      type:'object',additionalProperties:false,properties:{message:{type:'string'},evidence:{type:'array',items:{type:'integer',minimum:1}}},required:['message','evidence'],
+    }}}
+    const raw=await ai.complete([
+      {role:'system',content:'你是用户的 QQ 训练助理。用 training_summary 工具写一段今天的训练建议，约45至80个汉字，像平时说话。根据原计划简短地交代怎么打或怎么练、做完后关注什么。不改安排。标题、日期、时间、主备选、条件和来源已有专门的栏位，正文不要再写。只给一个本场重点和一句赛后重点。不写逐步流程、计时统计、保底题数或临时缩短赛程，不写明日提醒。evidence 填支持此回复的原文片段序号，从1开始。'},
+      {role:'user',content:JSON.stringify({heading:page.heading,facts:facts.map((s,i)=>[i+1,s])})},
+    ],{label:'整理已保存的训练短版',tools:[tool],maxTokens:3200,timeoutMs:30000,maxRetries:1})
+    const value=Array.isArray(raw) ? raw.find(c=>c.function?.name==='training_summary')?.function?.arguments : raw
+    const result=JSON.parse(value.trim().replace(/^```(?:json)?\s*|\s*```$/gi,''))
+    const evidence=result.evidence?.map(item=>Number.isInteger(item)?facts[item-1]:item)
+    if(validTrainingSummary(result.message,evidence,page)) message=result.message.trim()
+  }catch{}
+  if(!message){
+    // The fallback contains only actual actions from this plan. Never append
+    // rejected secondary time ranges or the next day's notification.
+    const clauses=page.active.flatMap(line=>line.replace(/^.*?具体安排[：:]/u,'').split(/[，,]/u))
+      .map(s=>s.trim()).filter(s=>s && s.length<=72 && !clockRange.test(s) && !/\[\d+\]|\d[:：]\d/.test(s))
+    if(page.vp){
+      const rules=clauses.find(s=>/按正式赛规则|不看题解|先(?:通读|读完|浏览)/u.test(s))
+      const opening=clauses.find(s=>/先(?:通读|读完|浏览)/u.test(s))
+      const review=/补题|补过/u.test(page.sourceText) && /复盘/u.test(page.sourceText) ? '赛后把没做出来的题补一补，复盘时记下卡在哪里' :
+        clauses.find(s=>/赛后|整理.{0,6}卡点|记录.{0,5}(?:错|失误)/u.test(s))
+      message=[...new Set([rules,opening,review].filter(Boolean))].join('。')
+    }else{
+      const conditional=page.active.find(s=>/^(?:如果|若|要是).{1,70}$/u.test(s))
+      const alternative=page.active.find(s=>/^否则.{1,65}$/u.test(s))
+      message=conditional ? [conditional,alternative].filter(Boolean).join('；') :
+        clauses.find(s=>/补题|复盘|练习|整理|完成|继续/.test(s)) || ''
+    }
+    if(message) message+='。'
+  }
+  const labels=page.sources.map((source,i)=>{
+    const role=page.vp && page.sources.length>1 ? (i===0?'主选':'备选'+(page.backupCondition?'（'+page.backupCondition+'）':'')) : ''
+    return (role?role+'：':'')+compactTitle(source.title)+'\n'+source.url
+  })
+  return [page.heading,message,...labels].filter(Boolean).join('\n\n')
+}
+
+export class TrainingPlanService {
+  constructor(config, adapter, logger, options = {}) {
+    this.config = config
+    this.adapter = adapter
+    this.logger = logger
+    this.file = options.file || path.join(DATA_DIR, 'training-plans.json')
+    this.clock = options.clock || Date.now
+    this.generate = options.generate
+    this.review = options.review
+    this.compact = options.compact
+    this.presenting = new WeakMap()
+    this.plans = new Map()
+    this.deliveries = new Map()
+    this.dated = new Map()
+    this.inFlight = new Map()
+    this.generating = 0
+    this.retries = new Map()
+    this.pendingSave = Promise.resolve()
+    this.timer = null
+    this.ticking = false
+    this.pacer = new SendPacer(config, logger, TOPIC)
+  }
+
+  async init({start = true} = {}) {
+    const saved = await readJson(this.file, {})
+    for (const plan of Array.isArray(saved?.plans) ? saved.plans : []) {
+      if (!isQQOpenId(plan?.userId)) continue
+      try {
+        const settings = trainingPlanInput(plan)
+        this.plans.set(planKey(plan.userId, settings.mode, plan.taskId), { ...plan, ...settings })
+      } catch { this.logger.warn(TOPIC, '已跳过无法读取的计划') }
+    }
+    for (const [key, delivery] of Object.entries(saved?.deliveries || {})) {
+      if (!isQQOpenId(key.split(':')[0]) || typeof delivery?.date !== 'string' || !Array.isArray(delivery.urls)) continue
+      const plan = this.plans.get(key)
+      // Older records had one daily dispatch. Carry its slot forward on upgrade.
+      const slots = delivery.slots ?? (plan ? [slotKey(plan.slots[0])] : ['*'])
+      const { briefs, ...rest } = delivery
+      if (plan?.mode && plan.mode !== 'training') {
+        this.deliveries.set(key, { ...delivery, slots })
+        continue
+      }
+      this.deliveries.set(key, { ...rest, slots })
+      for (const [day, text] of Object.entries(briefs || {})) {
+        if (validDate(day) && typeof text === 'string' && text.trim() && text.length <= MAX_PLAN_LENGTH) this.dated.set(key + '/' + day, planResult(text))
+      }
+    }
+    for (const [key, record] of Object.entries(saved?.dated || {})) {
+      const [scope, day] = key.split('/')
+      const [id, mode = 'training'] = scope.split(':')
+      if (isQQOpenId(id) && MODES.has(mode) && validDate(day) && typeof record?.text === 'string' && record.text.trim() && record.text.length <= MAX_PLAN_LENGTH) this.dated.set(key, planResult(record))
+    }
+    for (const entry of Array.isArray(saved?.retries) ? saved.retries : []) {
+      const plan = this.plans.get(entry?.key)
+      const slot = plan?.slots.find(s => slotKey(s) === entry.stamp)
+      if (!slot || !validDate(entry.date) || !Number.isFinite(entry.at)) continue
+      this.retries.set(`${entry.key}/${entry.date}/${entry.stamp}`, {...entry, plan, slot})
+    }
+    this.prune(this.dated)
+    if (start) {
+      this.reschedule()
+      await this.tick()
+    }
+  }
+
+  reschedule() {
+    clearInterval(this.timer)
+    const seconds = Math.max(1, Number(this.config.value.trainingPlans?.checkIntervalSeconds) || 15)
+    this.timer = setInterval(() => this.tick().catch(() => this.logger.warn(TOPIC, '检查定时计划失败')), seconds * 1000)
+    this.timer.unref()
+  }
+
+  get(userId, mode = 'training', taskId) { return structuredClone(this.plans.get(planKey(userId, mode, taskId)) ?? null) }
+  list() { return structuredClone([...this.plans.values()]) }
+  savedVPPlans(userId) {
+    if (!isQQOpenId(userId)) return []
+    const results = []
+    for (const [key, record] of this.dated) {
+      const [scope, targetDate] = key.split('/')
+      const [owner, mode = 'training', taskId] = scope.split(':')
+      if (owner === userId && mode === 'training' && linkedUrls(record.text).some(url =>
+        /^https?:\/\/(?:www\.)?(?:codeforces\.com\/(?:gym|contest)\/\d+|(?:qoj\.ac|contest\.ucup\.ac)\/contest\/\d+)\/?(?:virtual\/?)?$/i.test(url))) {
+        const delivery = this.deliveries.get(scope)
+        let lastDeliveredAt = 0
+        if (delivery?.lastDeliveredTargetDate) {
+          if (delivery.lastDeliveredTargetDate === targetDate) lastDeliveredAt = delivery.lastDeliveredAt
+        } else if (validDate(delivery?.date)) {
+          for (const stamp of delivery.slots) {
+            const match = /^([01]\d:[0-5]\d|2[0-3]:[0-5]\d)\/([01])$/.exec(stamp)
+            if (match && offsetDate(delivery.date, Number(match[2])) === targetDate) {
+              lastDeliveredAt = Math.max(lastDeliveredAt, Date.parse(delivery.date + 'T' + match[1] + ':00+08:00'))
+            }
+          }
+        }
+        results.push({targetDate, ...(taskId && {taskId}), text:record.brief || record.text, ...(lastDeliveredAt && {lastDeliveredAt})})
+      }
+    }
+    return results.sort((a,b) => b.targetDate.localeCompare(a.targetDate))
+  }
+  *pendingTimes(plan, firstDate, lastDate) {
+    if (plan.paused) return
+    const key = planKey(plan.userId, plan.mode, plan.taskId)
+    const last = this.deliveries.get(key)
+    const created = Number.isFinite(Date.parse(plan.createdAt)) ? shanghaiTime(new Date(plan.createdAt)) : null
+    const first = plan.startDate > firstDate ? plan.startDate : firstDate
+    for (let date = first; date <= lastDate; date = offsetDate(date, 1)) {
+      for (const slot of plan.slots) {
+        if (!matchesWeekday(slot,date) || (created?.date === date && slot.time < created.time)) continue
+        if (last?.date === date && (last.slots.includes(slotKey(slot)) || last.slots.includes('*'))) continue
+        yield new Date(date + 'T' + slot.time + ':00+08:00').toISOString()
+      }
+    }
+  }
+  nextDue(plan, now = this.clock()) {
+    const today = shanghaiDate(new Date(now))
+    const first = plan.startDate > today ? plan.startDate : today
+    return this.pendingTimes(plan, first, offsetDate(first, 7)).next().value || null
+  }
+
+  commit(change) {
+    const pending = this.pendingSave.catch(() => {}).then(async () => {
+      const plans = new Map(this.plans)
+      const deliveries = new Map(this.deliveries)
+      const dated = new Map(this.dated)
+      const result = change(plans, deliveries, dated)
+      if (!result) return null
+      this.prune(dated)
+      const retries = [...this.retries.values()].filter(r => plans.get(r.key) === r.plan && Number.isFinite(r.at))
+        .map(({key,stamp,date,at}) => ({key,stamp,date,at}))
+      await writeJson(this.file, { plans: [...plans.values()], deliveries: Object.fromEntries(deliveries), dated: Object.fromEntries(dated), retries })
+      this.plans = plans
+      this.deliveries = deliveries
+      this.dated = dated
+      return result
+    })
+    this.pendingSave = pending
+    return pending
+  }
+
+  prune(dated) {
+    const today = shanghaiDate(new Date(this.clock()))
+    const earliest = offsetDate(today, -PLAN_HISTORY_DAYS)
+    const latest = offsetDate(today, PLAN_HORIZON_DAYS)
+    for (const key of dated.keys()) {
+      const day = key.split('/')[1]
+      if (day < earliest || day > latest) dated.delete(key)
+    }
+  }
+
+  clearFuture(dated, scope) {
+    const today = shanghaiDate(new Date(this.clock()))
+    for (const records of [dated, this.inFlight]) {
+      for (const key of records.keys()) if (key.startsWith(scope + '/') && key.split('/')[1] >= today) records.delete(key)
+    }
+  }
+
+  async invalidate(userId, mode = 'training') {
+    if (!isQQOpenId(userId) || !MODES.has(mode)) throw invalid('无效的计划身份或类别。')
+    return this.commit((plans, _deliveries, dated) => {
+      this.clearFuture(dated, planKey(userId, mode))
+      for (const [key, plan] of plans) if (plan.taskId && plan.userId === userId && plan.mode === mode) this.clearFuture(dated, key)
+      return true
+    })
+  }
+
+  async resolvePlan(plan, context, options = {}) {
+    const full = await this.resolveFullPlan(plan, context, options)
+    if (full === null || options.detailed || (plan.mode && plan.mode !== 'training')) return full
+    const key = planKey(plan.userId, 'training', plan.taskId) + '/' + context.targetDate
+    const saved = this.dated.get(key)
+    if (saved?.text !== full) throw new Error('当日计划已变更，请重新查看。')
+    return this.displayPlan(key,saved,context.targetDate)
+  }
+
+  async displayPlan(key, record, day) {
+    if (record.brief || !this.compact || !savedPresentation(record.text,day)) return record.brief || record.text
+    const existing = this.presenting.get(record)
+    if (existing) return existing
+    const pending=Promise.resolve().then(async ()=>{
+      const brief=await this.compact(record.text,day)
+      if (!brief || typeof brief!=='string' || brief.length>MAX_PLAN_LENGTH || linkedUrls(brief).some(url=>!record.urls.includes(url))) throw new Error('训练短版与原计划不一致')
+      await this.commit((_plans,_deliveries,dated)=>{
+        if (dated.get(key)!==record) throw new Error('当日计划已变更，请重新查看。')
+        dated.set(key,{...record,brief,briefVersion:2})
+        return true
+      })
+      return brief
+    }).finally(()=>this.presenting.delete(record))
+    this.presenting.set(record,pending)
+    return pending
+  }
+
+  async resolveFullPlan(plan, context, { refresh = false, onTrigger = false, existingOnly = false } = {}) {
+    const { userId, mode = 'training' } = plan
+    const { targetDate } = context
+    const today = shanghaiDate(new Date(this.clock()))
+    if (!isQQOpenId(userId) || !MODES.has(mode) || !validDate(targetDate) ||
+        targetDate < offsetDate(today, -PLAN_HISTORY_DAYS) || targetDate > offsetDate(today, PLAN_HORIZON_DAYS)) throw invalid('无效的计划身份、类别或目标日期。')
+    if (!this.privateAllowed(userId)) throw new Error('缺少私聊权限')
+    if (mode !== 'training') return planResult(await this.generate(plan, context)).text
+    const scope = planKey(userId, mode, plan.taskId)
+    const key = scope + '/' + targetDate
+    await this.pendingSave.catch(() => {})
+    const snapshot = this.dated.get(key)
+    const last = this.deliveries.get(scope)
+    const ownUrls = new Set(snapshot?.urls || [])
+    const previousDate = offsetDate(targetDate,-1)
+    const previousTraining = this.dated.get(scope + '/' + previousDate)
+    const run = {
+      ...context, previous: snapshot?.text || '',
+      ...(previousTraining && {previousTraining:{date:previousDate, text:previousTraining.text.slice(0,1800)}}),
+      excludeUrls: [...new Set([...(last?.urls || []), ...(context.excludeUrls || [])])].filter(url => !ownUrls.has(url)),
+    }
+    const running = this.inFlight.get(key)
+    if (running) {
+      if (refresh && !running.refresh && !running.replacement) {
+        running.replacement = running.promise.then(() => this.resolveFullPlan(plan, context, { refresh: true }))
+      }
+      const text = await (running.replacement || running.promise)
+      if (onTrigger) await this.reviewCached(plan, run, text)
+      return text
+    }
+    if (snapshot && !refresh) {
+      this.logger.info(TOPIC, `沿用已保存的训练计划 target=${targetDate}`)
+      if (onTrigger) await this.reviewCached(plan, run, snapshot.text)
+      return snapshot.text
+    }
+    if (existingOnly) return null
+    if (this.generating >= 32) throw new Error('正在制定的计划较多，请稍后再试。')
+    const task = { refresh }
+    this.generating++
+    task.promise = Promise.resolve().then(async () => {
+      const result = planResult(await this.generate(structuredClone(plan), run))
+      await this.commit((_plans, _deliveries, dated) => {
+        if (!this.privateAllowed(userId)) throw new Error('缺少私聊权限')
+        if (this.inFlight.get(key) !== task) throw new Error('计划规则已变更，请重新查询。')
+        dated.set(key, result)
+        return true
+      })
+      this.logger.info(TOPIC, `${refresh ? '已重新安排' : '已首次保存'}训练计划 target=${targetDate}`)
+      return result.text
+    }).finally(() => {
+      this.generating--
+      if (this.inFlight.get(key) === task) this.inFlight.delete(key)
+    })
+    this.inFlight.set(key, task)
+    return task.promise
+  }
+
+  async reviewCached(plan, context, text) {
+    if (!this.review) throw new Error('定时任务尚未配置 AI 复核。')
+    await this.review(structuredClone(plan), { ...context, previous: text })
+  }
+
+  async start(userId, input, { append = false, taskId } = {}) {
+    if (!isQQOpenId(userId)) throw invalid('请在 QQ 官方机器人私聊中设置计划。')
+    if (this.config.value.trainingPlans?.enabled === false) throw invalid('定时计划功能尚未开启。')
+    const settings = trainingPlanInput(input)
+    const now = new Date(this.clock())
+    if (taskId) return this.edit(userId, settings.mode, taskId, settings)
+    const plan = { userId, ...settings, createdAt: now.toISOString(), startDate: firstDeliveryDate(settings.slots, shanghaiTime(now)) }
+    const saved = await this.commit((plans, deliveries, dated) => {
+      let key = planKey(userId, settings.mode)
+      if (append && plans.has(key)) {
+        plan.taskId = randomUUID()
+        key = planKey(userId, settings.mode, plan.taskId)
+      }
+      const existing = plans.get(key)
+      if (existing && JSON.stringify(trainingPlanInput(existing)) === JSON.stringify(settings)) return existing
+      this.clearFuture(dated, key)
+      plans.set(key, plan)
+      const last = deliveries.get(key)
+      if (last?.briefs) deliveries.set(key, { ...last, briefs: {} })
+      return plan
+    })
+    return structuredClone(saved)
+  }
+
+  async edit(userId, mode = 'training', taskId, input, {matches, moved = [], paused} = {}) {
+    const key = planKey(userId, mode, taskId)
+    const settings = trainingPlanInput({...input, mode})
+    return this.commit((plans, deliveries, dated) => {
+      const previous = plans.get(key)
+      if (!previous || (matches && !matches(previous))) throw Object.assign(new Error('这项定时任务已发生变化，请重新查看。'),{status:409})
+      const nextPaused = paused ?? Boolean(previous.paused)
+      if (nextPaused === Boolean(previous.paused) && JSON.stringify(trainingPlanInput(previous)) === JSON.stringify(settings)) return structuredClone(previous)
+      const clock = shanghaiTime(new Date(this.clock()))
+      const plan = {...previous,...settings,updatedAt:new Date(this.clock()).toISOString()}
+      if (paused != null) plan.paused = paused
+      const last = deliveries.get(key)
+      const sameDay = last?.date === clock.date
+      const delivered = new Set(sameDay ? last.slots : [])
+      const oldSlots = new Set(previous.slots.filter(s=>matchesWeekday(s,clock.date)).map(slotKey))
+      for (const slot of settings.slots) {
+        if ((previous.paused || !oldSlots.has(slotKey(slot))) && slot.time < clock.time && matchesWeekday(slot,clock.date)) delivered.add(slotKey(slot))
+      }
+      for (const [oldSlot,newSlot] of moved) {
+        if (sameDay && last.slots.includes(slotKey(oldSlot)) && matchesWeekday(oldSlot,clock.date) && matchesWeekday(newSlot,clock.date)) delivered.add(slotKey(newSlot))
+      }
+      if (previous.target !== settings.target || previous.platform !== settings.platform || previous.difficulty !== settings.difficulty) {
+        this.clearFuture(dated,key)
+        if (last?.briefs) deliveries.set(key,{...last,briefs:{}})
+      }
+      if (delivered.size) deliveries.set(key,{...deliveries.get(key),date:clock.date,slots:[...delivered],urls:last?.urls || []})
+      if (previous.startDate > clock.date) plan.startDate = firstDeliveryDate(settings.slots,clock)
+      plans.set(key,plan)
+      return structuredClone(plan)
+    })
+  }
+
+  async stop(userId, mode = 'training', taskId, {matches} = {}) {
+    const key = planKey(userId, mode, taskId)
+    return this.commit((plans, deliveries, dated) => {
+      const plan = plans.get(key)
+      if (!plan) return null
+      if (matches && !matches(plan)) throw Object.assign(new Error('这项定时任务已发生变化，请重新查看。'),{status:409})
+      this.clearFuture(dated, key)
+      plans.delete(key)
+      const last = deliveries.get(key)
+      if (last?.date === shanghaiDate(new Date(this.clock()))) deliveries.set(key, { date: last.date, slots: last.slots, urls: [] })
+      else deliveries.delete(key)
+      return structuredClone(plan)
+    })
+  }
+
+  privateAllowed(userId) {
+    const bot = this.config.value.bot || {}
+    const allowList = textToList(bot.privateAllowUsers)
+    return bot.enabled !== false && bot.privateEnabled !== false && (!allowList.length || allowList.some(entry => extractQQ(entry) === userId))
+  }
+
+  canSend(userId) {
+    if (!this.privateAllowed(userId) || this.config.value.trainingPlans?.enabled === false || this.adapter.canSendActive === false) return false
+    const targets = this.adapter.knownTargets?.().private
+    return !targets || targets.some(({ id }) => id === userId)
+  }
+
+  async dispatch(key, plan, slot, date, clock) {
+    if (plan.paused) return
+    const last = this.deliveries.get(key)
+    const stamp = slotKey(slot)
+    if (last?.date === date && (last.slots.includes(stamp) || last.slots.includes('*'))) return
+    const retryKey = `${key}/${date}/${stamp}`
+    const retry = this.retries.get(retryKey)
+    if (retry?.plan === plan && retry.at > clock()) return
+    const targetDate = offsetDate(date, slot.dayOffset)
+    const previous = last?.briefs?.[targetDate] ?? ''
+    const previousUrls = new Set(linkedUrls(previous))
+    const excludeUrls = (last?.urls || []).filter(url => !previousUrls.has(url))
+    let sent = false
+    try {
+      const deliveryDate = shanghaiDate(new Date(clock()))
+      const context = { slot: structuredClone(slot), date: deliveryDate, scheduledDate:date, targetDate, previous, excludeUrls }
+      const fixed = plan.mode === 'training'
+      const datedKey = key + '/' + targetDate
+      const generated = fixed ? null : planResult(await this.generate(structuredClone(plan), context))
+      let text = fixed ? await this.resolvePlan(plan, context, { onTrigger: true }) : generated.text
+      await this.pacer.run(async () => {
+        if (fixed) {
+          await this.pendingSave.catch(() => {})
+          const pending = this.inFlight.get(datedKey)
+          if (pending) await pending.promise
+          const current = this.dated.get(datedKey)
+          text = current && await this.displayPlan(datedKey,current,targetDate)
+        }
+        if (!text) throw new Error('当日计划已失效')
+        if (this.plans.get(key) !== plan || plan.paused || !this.canSend(plan.userId)) return
+        if (shanghaiDate(new Date(clock())) !== deliveryDate) throw new Error('生成期间已跨日，重新核对送达日期。')
+        await this.adapter.sendPrivate(plan.userId, fixed ? trainingMessageForDate(text,targetDate,deliveryDate) : text)
+        sent = true
+      })
+      if (!sent) return
+      this.retries.delete(retryKey)
+      await this.commit((plans, deliveries) => {
+        const current = deliveries.get(key)
+        if (current?.date > date) return true // Late retries preserve all newer delivered slots.
+        const slots = current?.date === date ? current.slots : []
+        const record = { date, slots: [...new Set([...slots, stamp])], urls: [] }
+        if (plans.get(key) === plan) {
+          const urls = fixed ? this.dated.get(datedKey)?.urls || linkedUrls(text) : generated.urls
+          record.urls = [...new Set([...(current?.urls || []), ...urls])].slice(-HISTORY_SIZE)
+          if (fixed) {
+            record.lastDeliveredTargetDate = targetDate
+            record.lastDeliveredAt = clock()
+          } else {
+            record.briefs = Object.fromEntries(Object.entries(current?.briefs || {}).filter(([day]) => day >= date))
+            record.briefs[targetDate] = text
+          }
+        }
+        deliveries.set(key, record)
+        return true
+      })
+      this.logger.info(TOPIC, `计划已发送 mode=${plan.mode} date=${date} time=${slot.time} target=${targetDate}`)
+    } catch {
+      const seconds = Math.max(60, Number(this.config.value.trainingPlans?.retryIntervalSeconds) || 300)
+      if (this.plans.get(key) !== plan || plan.paused) return
+      this.retries.set(retryKey, { key, plan, slot, stamp, date, at: sent ? Infinity : clock() + seconds * 1000 })
+      if (!sent) await this.commit(() => true)
+      this.logger.warn(TOPIC, sent ? '消息已发送，保存送达状态失败' : '生成或发送计划失败，将重试该时段')
+    }
+  }
+
+  async tick(nowValue) {
+    if (this.ticking) return
+    this.ticking = true
+    const clock = nowValue === undefined ? this.clock : () => Number(nowValue)
+    try {
+      const today = shanghaiTime(new Date(clock()))
+      for (const [id, retry] of [...this.retries]) {
+        if (this.plans.get(retry.key) !== retry.plan || (retry.date < today.date && !Number.isFinite(retry.at))) this.retries.delete(id)
+        else if (retry.date < today.date && retry.at <= clock() && this.canSend(retry.plan.userId)) {
+          await this.dispatch(retry.key, retry.plan, retry.slot, retry.date, clock)
+        }
+      }
+      for (const [key, plan] of [...this.plans]) {
+        if (plan.paused || today.date < plan.startDate || !this.canSend(plan.userId)) continue
+        const created = plan.createdAt && shanghaiTime(new Date(plan.createdAt))
+        for (const slot of plan.slots) {
+          if (this.plans.get(key) !== plan) break
+          const latest = shanghaiTime(new Date(clock()))
+          if (latest.date !== today.date) break
+          if (latest.time < slot.time || !matchesWeekday(slot, today.date)) continue
+          if (created?.date === today.date && created.time > slot.time) continue
+          await this.dispatch(key, plan, slot, today.date, clock)
+        }
+      }
+      if ([...this.deliveries].some(([key, delivery]) => !this.plans.has(key) && delivery.date < today.date)) {
+        await this.commit((plans, deliveries) => {
+          for (const [key, delivery] of deliveries) if (!plans.has(key) && delivery.date < today.date) deliveries.delete(key)
+          return true
+        })
+      }
+    } finally { this.ticking = false }
+  }
+}

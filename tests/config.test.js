@@ -5,21 +5,33 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
-import { ConfigManager, applyDeploymentDefaults, defaults, normalizeRandomReplyGroups, normalizeWeatherSubscriptions } from '../src/config.js'
+import { ConfigManager, applyDeploymentDefaults, defaults, normalizeRandomReplyGroups, normalizeWeatherSubscriptions, qqCredentials } from '../src/config.js'
 
-test('云端部署仅迁移本机默认的监听和 NapCat 地址', () => {
+test('云端部署迁移本机默认的监听地址，保留自定义地址', () => {
   const env = { JIANGYSBOT_SERVER_HOST: '0.0.0.0', JIANGYSBOT_NAPCAT_ENDPOINT: 'ws://napcat:6628' }
-  const migrated = applyDeploymentDefaults(structuredClone(defaults), { server: { host: '127.0.0.1' }, napcat: { endpoint: 'ws://127.0.0.1:6628' } }, env)
+  const migrated = applyDeploymentDefaults(structuredClone(defaults), { server: { host: '127.0.0.1' } }, env)
   assert.equal(migrated.server.host, '0.0.0.0')
-  assert.equal(migrated.napcat.endpoint, 'ws://napcat:6628')
+  assert.equal(migrated.napcat, undefined)
+  const saved = { server: { host: '192.168.1.8' } }
+  const config = applyDeploymentDefaults({ ...structuredClone(defaults), server: { ...defaults.server, host: saved.server.host } }, saved, env)
+  assert.equal(config.server.host, saved.server.host)
 })
 
-test('云端部署不覆盖用户保存的自定义连接地址', () => {
-  const env = { JIANGYSBOT_SERVER_HOST: '0.0.0.0', JIANGYSBOT_NAPCAT_ENDPOINT: 'ws://napcat:6628' }
-  const saved = { server: { host: '192.168.1.8' }, napcat: { endpoint: 'ws://10.0.0.5:6628' } }
-  const config = applyDeploymentDefaults({ ...structuredClone(defaults), server: { ...defaults.server, host: saved.server.host }, napcat: { ...defaults.napcat, endpoint: saved.napcat.endpoint } }, saved, env)
-  assert.equal(config.server.host, saved.server.host)
-  assert.equal(config.napcat.endpoint, saved.napcat.endpoint)
+test('QQ 凭证配置支持环境变量，密钥脱敏并在空白更新时保留', async () => {
+  const manager = new ConfigManager()
+  manager.save = async () => {}
+  manager.value.napcat = { token: 'legacy' }
+  await manager.update({ qq: { appId: ' 12345 ', appSecret: 'test-secret' } })
+  assert.deepEqual(qqCredentials(manager.value, {}), { appId: '12345', appSecret: 'test-secret' })
+  assert.deepEqual(qqCredentials(manager.value, { JIANGYSBOT_QQ_APP_ID: ' 67890 ', JIANGYSBOT_QQ_APP_SECRET: 'test-env' }), { appId: '67890', appSecret: 'test-env' })
+  assert.equal(manager.publicValue().qq.appSecret, '********')
+  assert.equal(manager.publicValue().napcat, undefined)
+  for (const appSecret of ['********', '   ']) await manager.update({ qq: { appSecret } })
+  assert.equal(manager.value.qq.appSecret, 'test-secret')
+  await assert.rejects(manager.update({ qq: { appId: 'invalid' } }), { status: 400 })
+  const openId = 'DDDDDDDDDDDDDDDDDDDDDDDDDDDD0004'
+  assert.deepEqual(normalizeRandomReplyGroups([{ groupId: openId, probability: 0 }]), [{ groupId: openId, probability: 0 }])
+  assert.deepEqual(normalizeWeatherSubscriptions([{ userId: openId }]), [{ userId: openId, city: '', enabled: true }])
 })
 
 test('随机回复配置规范群号并保留独立概率及零概率', () => {

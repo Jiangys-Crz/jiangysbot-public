@@ -1,0 +1,257 @@
+import { chineseNumber, reminderClock } from './reminders.js'
+import { taskListQuery } from './task-list-query.js'
+import { resolveReminderWhen } from './reminder-time.js'
+import { shanghaiDateTime, shanghaiTime } from './utils.js'
+
+const TTL = 10 * 60000
+const labels = {reminder:'普通提醒',training:'训练',general:'个人安排',research:'资料搜集',headlines:'资讯推送'}
+const numeral = /^(?:第\s*)?([\d零一二两三四五六七八九十百]+)\s*(?:个|条|项|号)?(?:任务|提醒|计划)?$/
+const recent = /刚才|刚刚|上一(?:个|条|项)|刚(?:建|加|设)/
+const denied = /^(?:如果|假如|例如|比如|举例|引用|“|「)|(?:不要|不用|不想|别)(?:再|帮我)?(?:取消|删除|改|推迟|提前|停止|暂停|恢复)|(?:会怎样|会发生什么)/
+const actions = {pause:/暂停|暂时.{0,6}停|先.{0,3}停|停一(?:下|阵|段)/,resume:/恢复|重启|继续|重新(?:开|启)|取消暂停/,edit:/改|调整|提前|推[迟后]|延[迟后]|挪|换|变[更成]|加上|比(?:原来|之前|刚才)(?:的时间)?[早晚]|[早晚](?:一?点儿?|一?些)(?=提醒|叫我|喊我|发|吧|[，。！!\s]|$)/, cancel:/取消|撤销|停止|停掉|停了|删[除去掉了]?|关掉|不(?:用|要)(?:再)?(?:定时|提醒|推送|发)|别(?:再)?(?:提醒|推送|发)/}
+
+function daysIn(text) {
+  if (/工作日/.test(text)) return [1,2,3,4,5]
+  if (/周末/.test(text)) return [6,7]
+  if (/每天|每日|天天/.test(text)) return [1,2,3,4,5,6,7]
+  const day = ch => '一二三四五六日'.indexOf(ch.replace('天','日')) + 1
+  const matches = text.matchAll(/(?:周|星期|礼拜)([一二三四五六日天])(?:\s*([至到~-])\s*(?:周|星期|礼拜)?([一二三四五六日天]))?((?:[、和及，,]\s*(?:周|星期|礼拜)?[一二三四五六日天])*)/g)
+  const out = new Set()
+  for (const [,first,range,last,extra] of matches) {
+    let current = day(first)
+    out.add(current)
+    if (range) while (current !== day(last)) { current = current % 7 + 1; out.add(current) }
+    for (const ch of extra.match(/[一二三四五六日天]/g) || []) out.add(day(ch))
+  }
+  return [...out].sort((a,b)=>a-b)
+}
+
+const clockText = t => [t.hour,t.minute].map(n=>String(n).padStart(2,'0')).join(':')
+const compactQuote = text => text.normalize('NFKC').replace(/\s/gu,'')
+const normalizeRef = text => compactQuote(text).replace(/(带|拿|穿)上/g,'$1').toLowerCase()
+function hasQuote(words, value) {
+  const quote = compactQuote(value)
+  if (!quote) return false
+  return words.split('\n').some(turn => {
+    const original = compactQuote(turn)
+    for (let at = original.indexOf(quote); at !== -1; at = original.indexOf(quote,at+1)) {
+      // 8点 is not the user's quoted time if it only occurs inside 18点.
+      if (/^\d/.test(quote) && /\d/.test(original[at-1] || '')) continue
+      if (/\d$/.test(quote) && /\d/.test(original[at+quote.length] || '')) continue
+      return true
+    }
+    return false
+  })
+}
+const taskLabel = row => String(row.title || row.content).replace(/\s+/g,' ').trim()
+const formatRows = rows => rows.map((r,i)=>`${i+1}. ${taskLabel(r)}${r.paused ? '（已暂停）' : ''} · ${r.displaySchedule || r.schedule}`).join('\n')
+const describes = (row,ref) => {
+  if (!ref) return false
+  const needle = ref.replace(/(?:这|那)?(?:一)?(?:条|项|个)?(?:定时)?(?:任务|计划|提醒)$/, '').trim() || ref
+  const hay = normalizeRef([row.content, row.title, labels[row.mode]].filter(Boolean).join(' '))
+  if (hay.includes(normalizeRef(needle))) return true
+  const day = needle.match(/(?:星期|周|礼拜)[一二三四五六日天]/)?.[0]
+  const subject = day && needle.replace(day,'').replace(/的/g,'').trim()
+  return Boolean(subject && hay.includes(normalizeRef(subject)) && (row.schedule?.includes(day) ||
+    row.slots?.some(s=>!s.weekdays || s.weekdays.includes(daysIn(day)[0]))))
+}
+
+export class TaskDialog {
+  constructor(bot) {
+    this.bot = bot
+    this.menus = new Map()
+    this.pending = new Map()
+    this.last = new Map()
+  }
+
+  valid(map, user) {
+    const entry = map.get(user)
+    if (entry && entry.expires > Date.now()) return entry
+    map.delete(user)
+  }
+
+  remember(user, id) { this.last.set(String(user),{id,expires:Date.now()+TTL}) }
+
+  rows(event) {
+    if (event.message_type !== 'private' || !this.bot.privateAllowed(event.user_id)) return []
+    return this.bot.personalTaskRows(String(event.user_id),event.receivedAt || Date.now())
+  }
+
+  context(event) {
+    const user = String(event.user_id)
+    const rows = this.rows(event)
+    // Invalidate displayed private data when a feature or access grant is revoked.
+    const visible = row => row.kind==='plan' ? this.bot.config.value.trainingPlans?.enabled :
+      this.bot.config.value.reminders.enabled && this.bot.reminders.allowed(user)
+    for (const cache of [this.menus,this.pending]) {
+      if (this.valid(cache,user)?.rows.some(row=>!visible(row))) cache.delete(user)
+    }
+    const menu = this.valid(this.menus,user)
+    const pending = this.valid(this.pending,user)
+    const displayed = menu?.rows || rows
+    return {rows,menu,pending, taskCatalog:displayed.map((r,i)=>({index:i+1,type:labels[r.mode],title:taskLabel(r),schedule:r.schedule,paused:r.paused || undefined})),
+      lastTaskIndex:displayed.findIndex(r=>r.id === this.valid(this.last,user)?.id)+1 || undefined,
+      pendingTask:pending ? {request:pending.request,question:pending.question,operation:pending.call.operation}:undefined}
+  }
+
+  async show(event, filter='', window=null) {
+    if (event.message_type !== 'private' || !this.bot.privateAllowed(event.user_id)) return this.bot.reply(event,'请在有权限的私聊中查看和管理自己的定时任务。',false)
+    const user = String(event.user_id)
+    const matches = this.rows(event).filter(r=>!filter || describes(r,filter))
+    const rows = window ? this.bot.personalTasks.inWindow(user,matches,window.start,window.end) : matches
+    this.pending.delete(user)
+    this.menus.set(user,{rows,expires:Date.now()+TTL})
+    if (!rows.length) {
+      await this.bot.reply(event, window ? `${window.label}没有${filter ? '与「'+filter+'」相关的' : ''}待执行的定时任务。` : filter ? '没有找到符合条件的定时任务。' : '你目前没有待执行的定时任务。',false,false)
+      return
+    }
+    const list = formatRows(rows)
+    await this.bot.replyNotice(event,{kind:'scheduledTaskList', facts:{count:rows.length,period:window?.label},anchors:{rows:list},fallback:(window?.label || '你')+'的定时任务（北京时间）\n'+list})
+  }
+
+  async ask(event, data, reason, choices=false) {
+    const user = String(event.user_id)
+    const question = await this.bot.reminderQuestionText(data.request, reason, !!data.askedDay)
+    // Present the same numbered rows the next response is allowed to address.
+    if (choices) this.menus.set(user,{rows:data.rows,expires:Date.now()+TTL})
+    this.pending.set(user,{...data,question,expires:Date.now()+TTL})
+    await this.bot.reply(event,question + (choices && data.rows.length ? '\n'+formatRows(data.rows) : ''),false,false)
+  }
+
+  resolve(ref, rows, menu, previous, user, words) {
+    if (!ref) return previous
+    if (!normalizeRef(words).includes(normalizeRef(ref))) return null
+    const ordinal = ref.normalize('NFKC').match(numeral)
+    if (ordinal) return menu && rows[chineseNumber(ordinal[1])-1]
+    if (recent.test(ref)) return rows.find(r=>r.id===this.valid(this.last,user)?.id)
+    const matches = rows.filter(row=>describes(row,ref))
+    return matches.length===1 ? matches[0] : null
+  }
+
+  changes(call, row, words, data, now) {
+    const patch = {...data.selection}
+    for (const [key,value] of [['content',call.content],['when',call.when],['slot',call.slot]]) {
+      if (value && !hasQuote(words,value)) return {question:'你想把这项任务改成什么内容或什么时间？'}
+      if (key==='content' && value) patch.content=value
+    }
+    if (call.jobMode && call.content) patch.jobMode=call.jobMode
+    const slot = call.slot?.normalize('NFKC') || (row.kind==='plan' && call.reference?.match(/(?:周|星期)[一二三四五六日天]/)?.[0]) || ''
+    if (slot) {
+      const days=daysIn(slot), t=reminderClock(slot)
+      if (days.length>1) return {question:'要调整哪一个原有时段？请告诉我原来的星期和时间。'}
+      if (days.length) patch.slotWeekday=days[0]
+      if (t) patch.slotTime=clockText(t)
+    }
+    if (call.allSlots && /所有|全部|统一|都|一起|每个/.test(words)) {
+      patch.applyAll=true
+      delete patch.slotTime
+      delete patch.slotWeekday
+    }
+    const when=call.when?.normalize('NFKC') || ''
+    const shift=this.bot.reminderShift(when)
+    if (shift!=null) patch.shiftMinutes=shift
+    else if (when) {
+      const weekdays = daysIn(when)
+      const clock = reminderClock(when)
+      if (row.kind==='reminder') {
+        if (/每天|每日|天天/.test(when)) patch.cadence='daily'
+        else if (/每(?:个)?(?:周|星期|礼拜)|工作日|周末/.test(when)) patch.cadence='weekly'
+        else if (/单次|一次|只.{0,2}(?:今|明|后)天/.test(when)) patch.cadence='once'
+      }
+      const isRecurring=row.kind==='plan' || (patch.cadence!=='once' && (row.recurrence || /每|工作日|周末/.test(when)))
+      if (isRecurring && weekdays.length && patch.cadence!=='daily') patch.weekdays=weekdays
+      if (isRecurring && /(?:今天|明天|后天|\d{1,2}月\d|\d{4}-\d)/.test(when)) return {question:'这是循环任务。你希望以后按哪个星期、几点执行？'}
+      const dated = /今|明|后天|星期|周|礼拜|月\d|\d[-/.]\d|分钟后|小时后/.test(when)
+      if (!isRecurring && (dated || data.askedDay || data.times?.length)) {
+        const times = [...(data.times || [])]
+        if (times.at(-1)?.text!==when) times.push({text:when,at:+now,askedDay:!!data.askedDay})
+        const t = clock || ((row.dueAt || row.scheduledAt) && shanghaiTime(new Date(row.dueAt || row.scheduledAt)))
+        const source = (t ? clockText(t) : '')+' 办理事项'
+        const steps = t && !times.some(turn=>reminderClock(turn.text)) ? [{text:clockText(t),at:+now},...times] : times
+        const result=resolveReminderWhen(steps,source,now)
+        if (result.question) return {question:result.question, times,askedDay:result.confirmDay}
+        patch.dueAt=result.parsed.dueAt
+      } else if (clock) patch.time=clockText(clock)
+      else if (!patch.weekdays && !patch.cadence) return {question:'想改到什么时间？可以直接说新的钟点，或说推迟多久。'}
+    }
+    if (!patch.content && !patch.time && !patch.dueAt && !patch.shiftMinutes && !patch.weekdays && !patch.cadence) return {question:'这项定时任务要怎么改？可以告诉我新的时间或执行内容。'}
+    return {patch}
+  }
+
+  async handle(event, call, text, context) {
+    const user=String(event.user_id)
+    if (event.message_type!=='private' || !this.bot.privateAllowed(user)) return this.show(event)
+    if (call.operation==='list') {
+      const query=taskListQuery(text,call,new Date(event.receivedAt || Date.now()))
+      return this.show(event,query.reference,query.window)
+    }
+    const pending=call.continuation && context.pending
+    if (pending && this.valid(this.pending,user)!==pending) return
+    if (pending && pending.call.operation!==call.operation) return this.show(event)
+    if (!pending && call.continuation) return this.show(event)
+    const words=pending ? pending.request+'\n'+text : text
+    // An explicit temporary stop can always be resumed.
+    if (call.operation==='cancel' && actions.pause.test(words)) call={...call,operation:'pause'}
+    const requested = actions[call.operation].test(words) || (call.operation==='edit' && this.bot.reminderShift(words)!=null)
+    if (!requested || denied.test(words.trim()) || denied.test(text.trim())) {
+      await this.bot.reply(event,'需要我对哪项定时任务做什么？',false)
+      return
+    }
+    const rows=pending?.rows || context.menu?.rows || context.rows
+    const previous=pending?.row
+    const edit={...pending?.call,...call}
+    const ref=call.reference || (previous ? '' : pending?.call.reference)
+    const scope = !pending && ref && !numeral.test(ref) ? context.rows : rows
+    const row=this.resolve(ref,scope,context.menu,previous,user,words)
+    const data={request:words,rows,call:edit,row,selection:pending?.selection,...(pending?.times && {times:pending.times,askedDay:pending.askedDay})}
+    if (!row) return this.ask(event,data,'你说的是哪一项定时任务？可以直接回复序号或具体事项。',true)
+    const current = this.rows(event).find(r=>r.id===row.id)
+    if (!current || current.version!==row.version) {
+      await this.bot.reply(event,'这项任务刚发生了变化，请按最新清单重新选择。',false)
+      return this.show(event)
+    }
+    const now=new Date(event.receivedAt || Date.now())
+    let patch
+    if (call.operation==='edit' || (call.operation==='resume' && edit.when)) {
+      if (pending?.askedDay && (text.includes('今天') || text.includes('明天')) && call.when===pending.call.when) edit.when=text
+      const changes=this.changes(edit,row,words,data,now)
+      if (changes.question) return this.ask(event,{...data,...changes},changes.question)
+      patch=changes.patch
+      data.selection = Object.fromEntries(['slotWeekday','slotTime'].filter(k=>patch[k]!=null).map(k=>[k,patch[k]]))
+    }
+    const wholeTask=/整(?:个|条|项|份)|整个周期|所有时段|全部时段/.test(text)
+    const appliesToSlots=row.kind==='plan' || row.recurrence
+    const slotText=(edit.slot && hasQuote(words,edit.slot) ? edit.slot : words).normalize('NFKC')
+    const specifiedDays=daysIn(slotText)
+    const specifiedTime=reminderClock(slotText)
+    const partial = appliesToSlots && !wholeTask && (specifiedDays.length || specifiedTime)
+    if (partial && call.operation==='cancel') {
+      if (specifiedDays.length>1) return this.ask(event,data,'要移除哪个时段？可以说原先的星期和钟点，或明确取消整项任务。')
+      patch={removeSlot:true}
+      if (specifiedDays.length) patch.slotWeekday=specifiedDays[0]
+      if (specifiedTime) patch.slotTime=clockText(specifiedTime)
+    } else if (partial && call.operation==='pause' && (row.slots?.length>1 || row.slots?.some(s=>!s.weekdays || s.weekdays.length>1) || row.recurrence?.weekdays?.length>1)) {
+      return this.ask(event,data,'暂停会暂停这项任务的全部时段。你想暂停整项任务，还是只调整指定时段？')
+    }
+    if (call.operation==='pause' || call.operation==='resume') patch={...patch,paused:call.operation==='pause'}
+    this.pending.delete(user)
+    let result
+    try {
+      result = call.operation==='cancel' && !patch ? await this.bot.personalTasks.remove(user,row) : await this.bot.personalTasks.update(user,row,patch,+now,event)
+    } catch (error) {
+      if (error.status===400) return this.ask(event,data,error.message)
+      if (error.status===404 || error.status===409) return this.show(event)
+      throw error
+    }
+    if (call.operation!=='cancel') this.remember(user,result.id)
+    // Keep previous numbering, including removed rows. A stale ordinal must not
+    // select the task which happened to move into the deleted row's position.
+    const menu=this.valid(this.menus,user)
+    if (menu && (call.operation!=='cancel' || patch?.removeSlot)) menu.rows=menu.rows.map(r=>r.id===row.id ? result : r)
+    const title=taskLabel(result)
+    const action=patch?.removeSlot ? '已移除指定时段' : {edit:'已修改',pause:'已暂停',resume:'已恢复',cancel:'已取消'}[call.operation]
+    const schedule=call.operation==='cancel' && !patch?.removeSlot ? '' : result.schedule
+    await this.bot.replyNotice(event,{kind:'scheduledTaskChanged',facts:{content:title,action,assistantJob:result.mode !== 'reminder'},anchors:{task:title,schedule},
+      fallback:action+'定时任务「'+title+'」。'+(schedule ? '北京时间'+schedule+'。' : '')})
+  }
+}

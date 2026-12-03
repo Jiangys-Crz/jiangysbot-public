@@ -1,12 +1,8 @@
 import { clamp, sleep } from './utils.js'
 
-// 拟人化发送节奏：真人不会秒回，也不会在同一时刻向所有人同时群发。
-// 延时由两部分组成：
-// 1) 基础延时（默认在 2~3 秒之间随机），保证任何一条消息都不会瞬间发出；
-// 2) 按字数计算的“打字时间”，增长速度是次线性的（默认指数 0.7），
-//    所以字数越多延时越长，但不会随字数线性膨胀到不可用。
+// 只有主动开启模拟打字时，才按字数和随机间隔安排发送。
 export const humanDelayDefaults = {
-  enabled: true,
+  enabled: false,
   minDelayMs: 2000,
   minDelayJitterMs: 1000,
   perCharMs: 160,
@@ -18,12 +14,8 @@ export const humanDelayDefaults = {
   broadcastGapMaxMs: 3000,
 }
 
-// 没有 humanDelay 段（老配置或只关心其它逻辑的单元测试）时视为关闭；
-// 正常运行由 ConfigManager 合并 defaults 后提供该配置段。
 export function humanDelayOptions(config) {
-  const raw = config?.value?.humanDelay
-  if (!raw) return { ...humanDelayDefaults, enabled: false }
-  return { ...humanDelayDefaults, ...raw }
+  return { ...humanDelayDefaults, ...config?.value?.humanDelay }
 }
 
 export function randomBetween(min, max, random = Math.random) {
@@ -53,6 +45,7 @@ export function remainingDelayMs(text, elapsedMs, options = {}) {
 // 单条消息的等待时间：以 base（本会话上一次发送或收到消息的时刻）为基准，
 // 并用 minimumMs 兜底分句之间的最小间隔。
 export function segmentDelayMs(text, { base = Date.now(), minimumMs = 0, options = {}, now = Date.now() } = {}) {
+  if (!options.enabled) return 0
   return Math.max(remainingDelayMs(text, Number(now) - Number(base), options), Math.max(0, Number(minimumMs) || 0))
 }
 

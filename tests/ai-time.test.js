@@ -14,6 +14,8 @@ test('AI 意图识别仅接受预定义路由', () => {
   assert.equal(parseIntent('{"intent":"delete_everything"}'), null)
   assert.equal(parseIntent('天气'), null)
   assert.deepEqual(parseIntentDecision('{"intent":"chat","use_memory":true,"use_knowledge":false}'), { intent: 'chat', useMemory: true, useKnowledge: false })
+  assert.deepEqual(parseIntentDecision('{"intent":"course","course_type":"exam","period":"tomorrow","action":"delete"}'), { intent: 'course', useMemory: false, useKnowledge: false, courseType: 'exam', period: 'tomorrow' })
+  assert.deepEqual(parseIntentDecision('{"intent":"headlines","query":" 算法竞赛 " }'), { intent: 'headlines', useMemory: false, useKnowledge: false, query: '算法竞赛' })
 })
 
 test('第一层意图路由 token 预算要足够推理模型输出完整 JSON', async () => {

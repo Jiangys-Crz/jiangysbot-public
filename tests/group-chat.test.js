@@ -12,7 +12,7 @@ const allow = { target: 'group', shouldReply: true, confidence: 0.98 }
 
 function fixture() {
   const config = { value: structuredClone(defaults) }
-  config.value.napcat.selfId = '99999'; config.value.bot.nicknames = ['沐晚柠']; config.value.bot.privateAllowUsers = ['12345']
+  config.value.napcat = { selfId: '99999' }; config.value.bot.nicknames = ['沐晚柠']; config.value.bot.privateAllowUsers = ['12345']
   config.value.bot.randomReplyGroups = [{ groupId: '67890', probability: 1 }]; config.value.bot.randomCooldownSeconds = 60
   config.value.bot.randomMinLength = 0
   config.value.favorability.enabled = false; config.value.reminders.enabled = false; config.value.courses.enabled = false; config.value.weather.enabled = false
@@ -108,7 +108,7 @@ test('同一群的追问主题及意图路由近期问题按发言者区分', ()
 })
 
 test('群聊记录包含发言者与机器人回复对象，当前消息不会重复输入造成复读误判', async () => {
-  const config = { value: structuredClone(defaults) }; config.value.napcat.selfId = '99999'
+  const config = { value: structuredClone(defaults) }; config.value.napcat = { selfId: '99999' }
   const event = { ...group, message_id: 3, message: '复读怎么了，这图配你正好' }
   const entries = [
     { role: 'user', name: '小红', userId: '54321', messageId: '1', content: '我一会儿搞个黄毛AI来试试' },

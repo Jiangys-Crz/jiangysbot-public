@@ -2,6 +2,8 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { DATA_DIR, atTargets, cosine, ensureDir, localEmbedding, readJson, shanghaiDate, writeJson } from './utils.js'
 
+import { normalizeVPHistory } from './vp-history.js'
+
 const MAX_COMPRESSION_CHARS = 12000
 
 export class Store {
@@ -11,7 +13,7 @@ export class Store {
     this.runtimeFile = path.join(DATA_DIR, 'runtime.json')
     this.conversationLogDir = path.join(DATA_DIR, 'conversation_logs')
     this.users = {}; this.runtime = { startCount: 0, messages: 0, replies: 0, startedAt: null }
-    this.contexts = new Map(); this.locks = new Map(); this.lastConversationCompressionDay = ''; this.conversationCompressor = null
+    this.contexts = new Map(); this.userSaves = Promise.resolve(); this.lastConversationCompressionDay = ''; this.conversationCompressor = null
   }
   async init() {
     await ensureDir(DATA_DIR)
@@ -26,30 +28,47 @@ export class Store {
     return {
       userId: String(user.userId || user.userid || ''), username: user.username || user.usersname || '', p: Number(user.p || 0), usage: Number(user.usage || 0),
       location: user.location || '', items: parseObject(user.items), portrait: user.portrait || '', mood: Number(user.mood || 0),
+      ...(user.lastVPLookup?.kind === 'vp' && Number.isFinite(user.lastVPLookup.at) && {
+        lastVPLookup:{kind:'vp',at:user.lastVPLookup.at,query:String(user.lastVPLookup.query || '').slice(0,180),contests:normalizeVPHistory(user.lastVPLookup.contests)}
+      }),
+      ...(Array.isArray(user.vpHistory) && {vpHistory: normalizeVPHistory(user.vpHistory)}),
+      assistantPreferences: Object.fromEntries(Object.entries(user.assistantPreferences || {}).filter(([key, text]) =>
+        /^[\p{L}\p{N} _-]{1,30}$/u.test(key) && !['__proto__', 'constructor', 'prototype'].includes(key) && typeof text === 'string' && text.length <= 1500)),
       privateFavorability: Number(user.privateFavorability ?? user.favorability ?? this.config.value.favorability.initial),
       groupFavorability: parseObject(user.groupFavorability), groupNicknames: parseObject(user.groupNicknames),
       favorabilityDates: { private: user.privateFavorabilityDate || '', ...parseObject(user.groupFavorabilityDates) }, usageDate: user.usageDate || '',
     }
   }
-  async saveUsers() { await writeJson(this.usersFile, this.users) }
+  async saveUsers(users = this.users) { await writeJson(this.usersFile, users) }
+  // All profiles share one file. Serialize commits across users and publish a
+  // new snapshot only after its atomic write succeeds.
+  commitUsers(change) {
+    const next = this.userSaves.then(async () => {
+      const users = {...this.users}
+      const result = await change(users)
+      await this.saveUsers(users)
+      this.users = users
+      return result
+    })
+    this.userSaves = next.catch(() => {})
+    return next
+  }
   async removeUsers(ids) {
-    const removed = [...new Set(Array.isArray(ids) ? ids.map(String) : [])].filter((id) => Object.hasOwn(this.users, id))
-    if (!removed.length) return []
-    for (const id of removed) delete this.users[id]
-    await this.saveUsers()
-    return removed
+    return this.commitUsers(users => {
+      const removed = [...new Set(Array.isArray(ids) ? ids.map(String) : [])].filter(id => Object.hasOwn(users, id))
+      for (const id of removed) delete users[id]
+      return removed
+    })
   }
   async saveRuntime() { await writeJson(this.runtimeFile, this.runtime) }
   async mutateUser(id, username, mutate) {
-    const key = String(id); const previous = this.locks.get(key) || Promise.resolve()
-    const current = previous.catch(() => {}).then(async () => {
-      if (!this.users[key]) this.users[key] = this.normalizeUser({ userId: key, username })
-      if (username) this.users[key].username = username
-      const result = await mutate(this.users[key]); await this.saveUsers(); return result ?? this.users[key]
+    return this.commitUsers(async users => {
+      const key = String(id)
+      const user = users[key] ? structuredClone(users[key]) : this.normalizeUser({userId:key,username})
+      if (username) user.username = username
+      users[key] = user
+      return await mutate(user) ?? user
     })
-    const tracked = current.finally(() => { if (this.locks.get(key) === tracked) this.locks.delete(key) })
-    this.locks.set(key, tracked)
-    return current
   }
   async getUser(id, username = '') {
     const key = String(id)
@@ -140,8 +159,11 @@ export class Store {
         value = Math.max(cfg.decayFloor, value - days * cfg.decayPerDay)
       }
       value = Math.max(0, Math.min(100, Math.round(value + amount)))
-      if (group) { user.groupFavorability[group] = value; user.groupNicknames[group] = event.sender?.card || event.sender?.nickname || '' }
-      else user.privateFavorability = value
+      if (group) {
+        user.groupFavorability[group] = value
+        const nickname = event.sender?.card || event.sender?.nickname
+        if (nickname) user.groupNicknames[group] = nickname
+      } else user.privateFavorability = value
       user.favorabilityDates[dateKey] = today
       return value
     })

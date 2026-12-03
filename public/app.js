@@ -1,13 +1,19 @@
 const state = { config: null, status: null, logs: [], users: [], selectedUsers: new Set(), courses: null, knowledgeBase: null, reminders: [], scheduledTasks: [], editingReminderId: null, editingScheduledTaskId: null, level: 'all' }
-import { installFeatureConsole } from './feature-console.js'
+import { installFeatureConsole, installResearchConsole } from './feature-console.js'
+import { QQDirectory } from './qq-directory.js'
+const qqDirectory = new QQDirectory()
+let qqTargets = null
 const LOG_IDLE_RETURN_MS = 15000
 let logReturnTimer = null
 let csrfToken = ''
 let eventsSource = null
+let qqTargetsRequest = null
+let memoriesRequest = null
 const AUTH_PATHS = new Set(['/auth/status', '/auth/login', '/auth/logout'])
+const QQ_TARGET_PATTERN = '[A-Fa-f0-9]{32}|[0-9]{5,}'
 const $ = (selector) => document.querySelector(selector)
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)]
-const titles = { overview: '运行概览', connection: '连接设置', persona: '人格设置', chat: '聊天设置', ai: 'AI 模型', memory: '记忆与好感度', knowledge: '知识库', memes: '表情包管理', features: '扩展功能', schedule: '课表设置', users: '用户数据', logs: '实时日志' }
+const titles = { overview: '运行概览', connection: '连接设置', persona: '人格设置', chat: '聊天设置', ai: 'AI 模型', memory: '记忆与好感度', knowledge: '知识库', research: '搜索与训练', memes: '表情包管理', features: '扩展功能', schedule: '课表设置', users: '用户数据', logs: '实时日志' }
 
 async function api(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase()
@@ -19,10 +25,30 @@ async function api(path, options = {}) {
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
   return data
 }
+function confirmAction(message) {
+  const dialog = $('#confirmDialog')
+  if (dialog.open) return Promise.resolve(false)
+  dialog.returnValue = 'cancel'
+  $('#confirmMessage').textContent = message
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), {once: true})
+    dialog.showModal()
+  })
+}
+
+function setMenuOpen(open) {
+  $('.sidebar').classList.toggle('is-open', open)
+  $('#navToggle').setAttribute('aria-expanded', String(open))
+}
+
 function showScreen(which) { $('#authScreen').hidden = which !== 'auth'; $('#consoleShell').hidden = which !== 'console' }
 function authError(message) { const box = $('#authError'); box.textContent = message || ''; box.hidden = !message }
 function showLoginScreen(message) {
-  stopEvents(); csrfToken = ''
+  stopEvents(); csrfToken = ''; qqTargetsRequest?.controller.abort(); qqTargetsRequest = null; qqTargets = null; qqDirectory.replace({})
+  if ($('#confirmDialog').open) $('#confirmDialog').close('cancel')
+  setMenuOpen(false)
+  $('#authSubmit').disabled = false
+  document.title = '登录 · JiangysBot 控制台'
   $('#authTitle').textContent = '登录管理后台'; $('#authDescription').textContent = '输入本次服务启动生成的登录令牌。'; $('#authSubmit').textContent = '登录'
   $('#authToken').value = ''
   showScreen('auth'); authError(message || '')
@@ -30,7 +56,7 @@ function showLoginScreen(message) {
 }
 function enterConsole() {
   showScreen('console'); authError('')
-  startEvents(); load(); go('overview')
+  startEvents(); load(); ensureDirectory().catch(error => notice(error.message, true)); go('overview')
 }
 function startEvents() {
   if (eventsSource) return
@@ -44,13 +70,13 @@ function set(object, path, value) { const parts = path.split('.'); let target = 
 function notice(message, error = false) { const box = $('#notice'); box.textContent = message; box.className = `notice${error ? ' error' : ''}`; box.hidden = false; clearTimeout(notice.timer); notice.timer = setTimeout(() => { box.hidden = true }, 3200) }
 function valueOf(input) { if (input.type === 'checkbox') return input.checked; if (input.type === 'number') return Number(input.value) / (input.hasAttribute('data-percent') ? 100 : 1); return input.value }
 function parseQqRemark(value) {
-  const text = String(value ?? '').trim(); const match = text.match(/^(\d{5,})(?:\s*[:：]\s*(.*))?$/)
+  const text = String(value ?? '').trim(); const match = text.match(new RegExp(`^(${QQ_TARGET_PATTERN})(?:\\s*[:：]\\s*(.*))?$`))
   return match ? { qq: match[1], remark: String(match[2] || '').trim() } : { qq: text, remark: '' }
 }
-// 白名单条目格式：QQ号[:备注][:每日上限]
+// 白名单条目格式：OpenID[:备注][:每日上限]
 function parseQqAllow(value) {
   const text = String(value ?? '').trim().replace(/[：]/g, ':')
-  const match = text.match(/^(\d{5,})(?::(.*))?$/)
+  const match = text.match(new RegExp(`^(${QQ_TARGET_PATTERN})(?::(.*))?$`))
   if (!match) return { qq: text, remark: '', limit: '' }
   let rest = String(match[2] || '').trim(); let limit = ''
   if (/^\d+$/.test(rest)) { limit = rest; rest = '' }
@@ -65,19 +91,19 @@ function appendListEditorRow(editor, value = '') {
   let input
   if (editor.dataset.entry === 'qq-allow') {
     const entry = parseQqAllow(value)
-    input = document.createElement('input'); input.type = 'text'; input.className = 'list-editor-input list-editor-qq'; input.value = entry.qq; input.placeholder = 'QQ 号'; input.inputMode = 'numeric'; input.autocomplete = 'off'
+    input = document.createElement('input'); input.type = 'text'; input.className = 'list-editor-input list-editor-qq'; input.value = entry.qq; input.placeholder = '用户 OpenID'; input.autocomplete = 'off'; input.spellcheck = false
     const remark = document.createElement('input'); remark.type = 'text'; remark.className = 'list-editor-input list-editor-remark'; remark.value = entry.remark; remark.placeholder = '备注（可选）'; remark.autocomplete = 'off'
     const limit = document.createElement('input'); limit.type = 'number'; limit.min = '0'; limit.step = '1'; limit.className = 'list-editor-input list-editor-limit'; limit.value = entry.limit; limit.placeholder = '上限（空=全局）'; limit.autocomplete = 'off'
     row.append(input, remark, limit)
   } else if (editor.dataset.entry === 'qq-remark') {
     const entry = parseQqRemark(value)
-    input = document.createElement('input'); input.type = 'text'; input.className = 'list-editor-input list-editor-qq'; input.value = entry.qq; input.placeholder = 'QQ 号'; input.inputMode = 'numeric'; input.autocomplete = 'off'
+    input = document.createElement('input'); input.type = 'text'; input.className = 'list-editor-input list-editor-qq'; input.value = entry.qq; input.placeholder = '用户 OpenID'; input.autocomplete = 'off'; input.spellcheck = false
     const remark = document.createElement('input'); remark.type = 'text'; remark.className = 'list-editor-input list-editor-remark'; remark.value = entry.remark; remark.placeholder = '备注（可选）'; remark.autocomplete = 'off'
     row.append(input, remark)
   } else if (editor.dataset.entry === 'weather-subscription') {
     const entry = value && typeof value === 'object' ? value : { userId: '', city: '', enabled: true }
-    const qqLabel = document.createElement('label'); qqLabel.textContent = '接收 QQ'
-    input = document.createElement('input'); input.className = 'weather-qq'; input.value = entry.userId || ''; input.placeholder = 'QQ 号'; input.inputMode = 'numeric'; input.required = true; input.pattern = '[1-9][0-9]{4,}'
+    const qqLabel = document.createElement('label'); qqLabel.textContent = '用户 OpenID'
+    input = document.createElement('input'); input.className = 'weather-qq'; input.value = entry.userId || ''; input.placeholder = '接收方 OpenID'; input.required = true; input.pattern = QQ_TARGET_PATTERN; input.spellcheck = false
     const cityLabel = document.createElement('label'); cityLabel.textContent = '城市'
     const city = document.createElement('input'); city.className = 'weather-city'; city.value = entry.city || ''; city.placeholder = '留空使用用户位置'; city.maxLength = 60
     const enabledLabel = document.createElement('label'); enabledLabel.className = 'weather-enabled-label'
@@ -85,8 +111,8 @@ function appendListEditorRow(editor, value = '') {
     qqLabel.append(input); cityLabel.append(city); enabledLabel.append(enabled, '启用'); row.append(qqLabel, cityLabel, enabledLabel)
   } else if (editor.dataset.entry === 'random-reply-group') {
     const entry = value && typeof value === 'object' ? value : { groupId: '', probability: 0.1 }
-    const groupLabel = document.createElement('label'); groupLabel.textContent = '群号'
-    input = document.createElement('input'); input.type = 'text'; input.className = 'list-editor-input list-editor-group-id'; input.value = String(entry.groupId ?? ''); input.placeholder = '输入群号'; input.inputMode = 'numeric'; input.autocomplete = 'off'; input.required = true; input.pattern = '[1-9][0-9]*'
+    const groupLabel = document.createElement('label'); groupLabel.textContent = '群 OpenID'
+    input = document.createElement('input'); input.type = 'text'; input.className = 'list-editor-input list-editor-group-id'; input.value = String(entry.groupId ?? ''); input.placeholder = '输入群 OpenID'; input.autocomplete = 'off'; input.required = true; input.pattern = '[A-Fa-f0-9]{32}|[1-9][0-9]*'; input.spellcheck = false
     const probabilityLabel = document.createElement('label'); probabilityLabel.textContent = '回复概率（%）'
     const probability = document.createElement('input'); probability.type = 'number'; probability.className = 'list-editor-input list-editor-probability'; probability.min = '0'; probability.max = '100'; probability.step = 'any'; probability.required = true; probability.value = typeof entry.probability === 'number' && Number.isFinite(entry.probability) ? Number((entry.probability * 100).toPrecision(15)) : ''; probability.placeholder = '0~100'
     groupLabel.append(input); probabilityLabel.append(probability); row.append(groupLabel, probabilityLabel)
@@ -97,8 +123,40 @@ function appendListEditorRow(editor, value = '') {
   const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'ghost list-editor-remove'; remove.textContent = '删除'; remove.setAttribute('aria-label', '删除此项')
   remove.onclick = () => row.remove()
   row.append(remove); editor.querySelector('.list-editor-add').before(row)
+  const type = {'bot.privateAllowUsers':'private','bot.randomIgnoreUsers':'member-any','courses.allowedUsers':'private','weather.subscriptions':'private','bot.randomReplyGroups':'group'}[editor.dataset.path]
+  if (type) bindIdentityInput(input,type)
   return input
 }
+function bindIdentityInput(input, type) {
+  if (input.dataset.qqType) return
+  input.dataset.qqType = type
+  const wrapper = document.createElement('span')
+  wrapper.className = 'qq-input'
+  input.replaceWith(wrapper)
+  const hint = document.createElement('small')
+  hint.className = 'qq-input-name'
+  wrapper.append(input,hint)
+  input.addEventListener('input', () => updateIdentityInput(input))
+  updateIdentityInput(input)
+}
+function updateIdentityInput(input) {
+  const id = input.value.trim()
+  const hint = input.nextElementSibling
+  hint.hidden = !id
+  if (!id) return
+  const type = input.dataset.qqType
+  if (type === 'member-any') {
+    hint.textContent = qqDirectory.memberNames(id).join(' / ') || qqDirectory.name('member',id)
+  } else if (type === 'warning-member') {
+    const group = $('[data-path="extras.warningGroup"]').value.trim()
+    hint.textContent = qqDirectory.members.get(id)?.has(group) || !qqDirectory.users.has(id) ?
+      qqDirectory.name('member',id,group) : qqDirectory.name('private',id)
+  } else {
+    const scope = type === 'scheduled' ? $('#scheduledTaskTargetType').value : type
+    hint.textContent = qqDirectory.name(scope,id)
+  }
+}
+function refreshIdentityInputs() { $$('input[data-qq-type]').forEach(updateIdentityInput) }
 function renderListEditor(editor, values) {
   editor.replaceChildren()
   const add = document.createElement('button'); add.type = 'button'; add.className = 'ghost list-editor-add'; add.textContent = editor.dataset.entry === 'random-reply-group' ? '添加群聊' : '添加'
@@ -115,8 +173,8 @@ function listEditorValues(editor) {
       const groupInput = row.querySelector('.list-editor-group-id'); const probabilityInput = row.querySelector('.list-editor-probability')
       const groupId = groupInput.value.trim(); const percentText = probabilityInput.value.trim(); const percent = Number(percentText)
       const invalid = (input, message) => { input.focus(); throw new Error(`随机回复第 ${index + 1} 行：${message}`) }
-      if (!/^[1-9]\d*$/.test(groupId)) invalid(groupInput, '请填写有效群号（不含空格、字母或前导零）')
-      if (seen.has(groupId)) invalid(groupInput, `群号 ${groupId} 已重复，请只保留一项`)
+      if (!/^(?:[A-Fa-f0-9]{32}|[1-9]\d*)$/.test(groupId)) invalid(groupInput, '请填写有效的群 OpenID')
+      if (seen.has(groupId)) invalid(groupInput, `群 ${groupId} 已重复，请只保留一项`)
       if (percentText === '' || !Number.isFinite(percent) || percent < 0 || percent > 100) invalid(probabilityInput, '回复概率必须填写 0 到 100 之间的数字')
       seen.add(groupId)
       return { groupId, probability: percent / 100 }
@@ -134,7 +192,11 @@ function listEditorValues(editor) {
 }
 function fillConfig() {
   $$('[data-path]:not([data-list-editor])').forEach((input) => { const value = get(state.config, input.dataset.path); if (input.type === 'checkbox') input.checked = Boolean(value); else input.value = value == null ? '' : input.hasAttribute('data-percent') ? Number((value * 100).toPrecision(12)) : value })
+  const secret = $('#qqAppSecret')
+  secret.value = ''
+  secret.placeholder = state.config?.qq?.appSecret ? '已设置，留空保留' : '输入 QQ 开放平台的 AppSecret'
   $$('[data-list-editor]').forEach((editor) => renderListEditor(editor, get(state.config, editor.dataset.path)))
+  refreshIdentityInputs()
 }
 function collectConfig() { const result = {}; $$('[data-path]:not([data-list-editor])').forEach((input) => set(result, input.dataset.path, valueOf(input))); $$('[data-list-editor]').forEach((editor) => set(result, editor.dataset.path, listEditorValues(editor))); return result }
 
@@ -142,20 +204,23 @@ async function load() {
   try { const [config, status, logs] = await Promise.all([api('/config'), api('/status'), api('/logs?limit=500')]); state.config = config; state.status = status; state.logs = logs; fillConfig(); renderStatus(); renderLogs() } catch (error) { notice(error.message, true) }
 }
 function renderStatus() {
-  const s = state.status; if (!s) return; const online = s.napcat.connected
-  const identity = online ? s.napcat.self || {} : {}; const botName = identity.nickname || (online ? '等待账号信息' : 'NapCat 未连接'); const botId = identity.user_id ? String(identity.user_id) : '等待账号信息'
+  const s = state.status; if (!s) return
+  const qq = s.qq || {}; const online = Boolean(qq.connected); const identity = qq.self || {}
+  const botName = online ? identity.nickname || state.config?.bot?.name || 'QQ 机器人' : 'QQ 机器人未连接'
+  const appId = state.config?.qq?.appId || identity.user_id
   $('#sideDot').className = online ? 'online' : 'offline'; $('#sideStatus').textContent = online ? '已连接' : '未连接'
-  $('#overviewName').textContent = botName; $('#overviewId').textContent = botId; renderNapCatAvatar(identity, online); $('#overviewDot').className = online ? 'online' : 'offline'
-  $('#systemNapCat').textContent = online ? '已连接' : '未连接'; $('#systemNapCat').className = online ? 'good' : 'bad'; $('#systemVersion').textContent = s.version || '—'; $('#systemNode').textContent = s.system?.node || '—'; $('#systemPlatform').textContent = s.system ? `${s.system.platform} ${s.system.arch}\n${s.system.release}` : '—'; $('#systemUptime').textContent = formatDuration(s.system?.uptime)
+  $('#overviewName').textContent = botName; $('#overviewId').textContent = appId ? `AppID ${appId}` : '等待配置 AppID'; renderBotAvatar(identity, botName, online); $('#overviewDot').className = online ? 'online' : 'offline'
+  $('#systemQQ').textContent = online ? '已连接' : '未连接'; $('#systemQQ').className = online ? 'good' : 'bad'; $('#systemVersion').textContent = s.version || '—'; $('#systemNode').textContent = s.system?.node || '—'; $('#systemPlatform').textContent = s.system ? `${s.system.platform} ${s.system.arch}\n${s.system.release}` : '—'; $('#systemUptime').textContent = formatDuration(s.system?.uptime)
+  $('#qqConnectionState').textContent = [online ? '已连接' : '未连接', qq.endpoint, !online && qq.error].filter(Boolean).join(' · ')
   $('#cpuModel').textContent = s.system?.cpuModel || 'unknown'; $('#cpuCores').textContent = s.system?.cpuCores ?? '—'; $('#cpuUsageText').textContent = formatPercent(s.system?.cpuUsage)
   $('#memoryTotal').textContent = formatBytes(s.system?.memoryTotal); $('#memoryUsed').textContent = formatBytes(s.system?.memoryUsed); $('#processMemory').textContent = formatBytes(s.system?.processMemory)
   setGauge('#cpuGauge', '#cpuGaugeValue', s.system?.cpuUsage); setGauge('#memoryGauge', '#memoryGaugeValue', s.system?.memoryPercent)
-  $('#statConnection').textContent = online ? 1 : 0; $('#statMessages').textContent = s.runtime.messages || 0; $('#statReplies').textContent = s.runtime.replies || 0; $('#statContexts').textContent = s.service.contexts || 0; $('#statReminders').textContent = s.service.reminders || 0
+  $('#statConnection').textContent = online ? 1 : 0; $('#statMessages').textContent = s.runtime.messages || 0; $('#statReplies').textContent = s.runtime.replies || 0; $('#statContexts').textContent = s.service.contexts || 0; $('#statReminders').textContent = s.service.personalTasks ?? s.service.reminders ?? 0
 }
-function renderNapCatAvatar(identity, online) {
-  const avatar = $('#overviewAvatar'); const fallback = $('#overviewAvatarFallback'); const userId = identity?.user_id
-  const avatarUrl = identity?.avatar || identity?.avatar_url || identity?.avatarUrl || (userId ? `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(userId)}&s=100` : '')
-  fallback.textContent = online && identity?.nickname ? identity.nickname.slice(0, 1).toUpperCase() : '?'
+function renderBotAvatar(identity, botName, online) {
+  const avatar = $('#overviewAvatar'); const fallback = $('#overviewAvatarFallback')
+  const avatarUrl = online ? identity.avatar || '' : ''
+  fallback.textContent = online ? botName.slice(0, 1).toUpperCase() : '?'
   const failed = avatar.dataset.failedUrl === avatarUrl
   avatar.hidden = !avatarUrl || failed; fallback.hidden = Boolean(avatarUrl) && !failed
   avatar.onload = () => { delete avatar.dataset.failedUrl; avatar.hidden = false; fallback.hidden = true }
@@ -182,11 +247,23 @@ function renderLogMessage(value) {
   }
   return result + escapeHtml(message.slice(lastIndex))
 }
+function logIdentities(value) {
+  // Resolve metadata only. Quoted message bodies may themselves contain OpenIDs.
+  const meta = String(value || '').split(/(?:^|\s)(?:content|text|prompt|query|response)=/,1)[0]
+  const session = meta.match(/(?:^|\s)(?:session|scope)=(group|private):([a-f0-9]{32}|[0-9]+)\b/i)
+  const group = session?.[1] === 'group' ? session[2] : meta.match(/(?:^|\s)group(?:_id|_openid|Id)?=([a-f0-9]{32}|[0-9]+)\b/i)?.[1]
+  const user = meta.match(/(?:^|\s)(?:user_id|user_openid|userId|user)=([a-f0-9]{32}|[0-9]+)\b/i)?.[1] ||
+    meta.match(/(?:^|\s)user=[^=\n]{0,110}? \(([a-f0-9]{32}|[0-9]+)\)/i)?.[1] || (session?.[1] === 'private' ? session[2] : '')
+  const details = []
+  if (group) details.push(qqDirectory.label('group',group))
+  if (user) details.push(qqDirectory.label(group ? 'member' : 'private',user,group))
+  return details.length ? '<small class="log-identities">' + escapeHtml(details.join(' / ')) + '</small>' : ''
+}
 function renderLogs() {
   const selected = state.logs
   const logList = $('#logList')
   const wasNearBottom = logList.scrollHeight - logList.scrollTop - logList.clientHeight < 80
-  logList.innerHTML = selected.map((item) => `<div class="log-line ${item.level}"><time>${logTime(item.time)}</time><span class="level">[${item.level === 'error' ? 'E' : item.level === 'warn' ? 'W' : 'I'}]</span><span class="source" style="--source-color:${sourceColor(item.source)}">${escapeHtml(item.source)}</span><span class="message">${renderLogMessage(item.message)}</span></div>`).join('') || '<div class="empty">暂无日志</div>'
+  logList.innerHTML = selected.map((item) => `<div class="log-line ${item.level}"><time>${logTime(item.time)}</time><span class="level">[${item.level === 'error' ? 'E' : item.level === 'warn' ? 'W' : 'I'}]</span><span class="source" style="--source-color:${sourceColor(item.source)}">${escapeHtml(item.source)}</span><span class="message">${renderLogMessage(item.message)}${logIdentities(item.message)}</span></div>`).join('') || '<div class="empty">暂无日志</div>'
   if (wasNearBottom || selected.length < 20) logList.scrollTop = logList.scrollHeight
 }
 function scheduleLogReturn() {
@@ -196,24 +273,167 @@ function scheduleLogReturn() {
   logReturnTimer = setTimeout(() => { logList.scrollTo({ top: logList.scrollHeight, behavior: 'smooth' }) }, LOG_IDLE_RETURN_MS)
 }
 function escapeHtml(value) { const div = document.createElement('div'); div.textContent = String(value ?? ''); return div.innerHTML.replaceAll('"', '&quot;').replaceAll("'", '&#39;') }
-function go(page) { document.body.dataset.page = page; $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.page === page)); $$('.page').forEach((p) => p.classList.toggle('active', p.id === `page-${page}`)); $('#pageTitle').textContent = titles[page]; $('#save').style.display = ['overview', 'users', 'logs'].includes(page) ? 'none' : ''; if (page === 'users') loadUsers(); if (page === 'features') { loadReminders(); loadScheduledTasks() } if (page === 'memory') loadMemories(); if (page === 'knowledge') loadKnowledgeBase(); if (page === 'memes') featureConsole.loadMemes(); if (page === 'schedule') loadCourses(); if (page === 'logs') requestAnimationFrame(() => { $('#logList').scrollTop = $('#logList').scrollHeight }) }
+function go(page, filters) {
+  document.body.dataset.page = page
+  const menuWasOpen = $('.sidebar').classList.contains('is-open')
+  setMenuOpen(false)
+  $$('#nav button').forEach(button => {
+    const active = button.dataset.page === page
+    button.classList.toggle('active', active)
+    if (active) button.setAttribute('aria-current', 'page')
+    else button.removeAttribute('aria-current')
+  })
+  document.title = titles[page] + ' · JiangysBot 控制台'
+  $$('.page').forEach((section) => section.classList.toggle('active', section.id === `page-${page}`))
+  $('#pageTitle').textContent = titles[page]
+  if (menuWasOpen) $('#pageTitle').focus({preventScroll: true})
+  window.scrollTo({top: 0})
+  $('#save').style.display = ['overview', 'users', 'logs'].includes(page) ? 'none' : ''
+  if (page === 'connection') loadQQTargets()
+  if (['persona','chat','schedule','logs'].includes(page)) ensureDirectory(true).catch(error => notice(error.message,true))
+  if (page === 'users') loadUsers()
+  if (page === 'features') { loadReminders(); loadScheduledTasks() }
+  if (page === 'memory') {
+    if (filters?.memoryType) $('#memoryFileType').value = filters.memoryType
+    if (filters?.scope) $('#memoryFileScope').value = filters.scope
+    loadMemories()
+  }
+  if (page === 'knowledge') loadKnowledgeBase()
+  if (page === 'research') researchConsole.load()
+  if (page === 'memes') featureConsole.loadMemes()
+  if (page === 'schedule') loadCourses()
+  if (page === 'logs') requestAnimationFrame(() => { $('#logList').scrollTop = $('#logList').scrollHeight })
+}
 
-async function loadUsers() { try { state.users = await api('/users'); renderUsers() } catch (error) { notice(error.message, true) } }
-function groupFavorabilityEntries(user) { return Object.entries(user.groupFavorability || {}).filter(([groupId, value]) => groupId && Number.isFinite(Number(value))).sort(([left], [right]) => left.localeCompare(right, 'zh-CN')) }
+function ensureDirectory(fresh = false) {
+  if (qqTargetsRequest) return qqTargetsRequest.promise
+  if (qqTargets && !fresh) return Promise.resolve(qqTargets)
+  const controller = new AbortController()
+  const promise = api('/qq/targets', {signal:controller.signal}).then(targets => {
+    if (controller.signal.aborted) throw new Error('目录加载已取消')
+    qqDirectory.replace(targets)
+    qqTargets = targets
+    refreshIdentityInputs()
+    if (document.body.dataset.page === 'logs') renderLogs()
+    return targets
+  }).finally(() => { if (qqTargetsRequest?.controller === controller) qqTargetsRequest = null })
+  qqTargetsRequest = {controller,promise}
+  return promise
+}
+function renderQQTargets(targets) {
+  for (const [type, list, rows, empty] of [
+    ['private',$('#qqPrivateTargets'),targets.private,'请先给机器人发一条私聊消息。'],
+    ['group',$('#qqGroupTargets'),targets.group,'请先在群聊中 @ 机器人。'],
+    ['member',$('#qqMemberTargets'),targets.members,'收到群成员消息后会在这里显示。'],
+  ]) {
+    list.innerHTML = (rows || []).map(({id,groupId,alias}) => {
+      const label = type === 'group' ? '补录群名' : '补录昵称'
+      return `<article class="qq-target" data-type="${type}" data-id="${escapeHtml(id)}" data-group="${escapeHtml(groupId)}">
+        <strong>${escapeHtml(qqDirectory.name(type,id,groupId))}</strong>
+        ${groupId ? '<small>所属群　' + escapeHtml(qqDirectory.label('group',groupId)) + '</small>' : ''}
+        <div class="qq-target-id"><input readonly aria-label="OpenID" value="${escapeHtml(id)}"><button class="ghost copy-open-id" type="button">复制</button></div>
+        <details><summary>${label}</summary><form class="qq-name-form"><label>${label}<input name="name" value="${escapeHtml(alias)}" maxlength="100" placeholder="清空并保存可移除补录名"></label><button class="secondary" type="submit">保存名称</button></form></details>
+      </article>`
+    }).join('') || '<p class="field-help">' + empty + '</p>'
+  }
+}
+async function loadQQTargets() {
+  const button = $('#loadQQTargets')
+  button.disabled = true
+  try { renderQQTargets(await ensureDirectory(true)) }
+  catch(error) { if (csrfToken) notice(error.message,true) }
+  finally { button.disabled = false }
+}
+async function saveTargetName(event) {
+  const form = event.target.closest('.qq-name-form')
+  if (!form) return
+  event.preventDefault()
+  const {type,id,group} = form.closest('.qq-target').dataset
+  const submit = form.querySelector('[type="submit"]')
+  submit.disabled = true
+  try {
+    const saved = await api('/qq/targets/' + type + '/' + encodeURIComponent(id) + '/name', {
+      method:'PUT',body:JSON.stringify({name:form.elements.name.value.trim(),...(type === 'member' && {groupId:group})}),
+    })
+    await qqTargetsRequest?.promise.catch(() => {})
+    if (!qqTargets) return
+    const rows = qqTargets[type === 'member' ? 'members' : type]
+    const index = rows.findIndex(row => row.id === saved.id && (type !== 'member' || row.groupId === group))
+    if (index === -1) { await loadQQTargets(); return }
+    rows[index] = saved
+    qqDirectory.replace(qqTargets)
+    refreshIdentityInputs()
+    for (const target of $$('.qq-target')) {
+      const entry = target.dataset
+      target.querySelector('strong').textContent = qqDirectory.name(entry.type,entry.id,entry.group)
+      if (entry.group) target.querySelector('small').textContent = '所属群　' + qqDirectory.label('group',entry.group)
+    }
+    form.elements.name.value = saved.alias || ''
+    form.closest('details').open = false
+    notice('名称已保存')
+  } catch (error) { notice(error.message,true) }
+  finally { submit.disabled = false }
+}
+async function copyTargetId(event) {
+  const button = event.target.closest('button.copy-open-id')
+  if (!button) return
+  const input = button.previousElementSibling
+  try { await navigator.clipboard.writeText(input.value); notice('OpenID 已复制') }
+  catch { input.select(); notice('已选中 OpenID，请手动复制') }
+}
+async function withDirectory(path,options) {
+  const [data] = await Promise.all([api(path,options),ensureDirectory(true).catch(() => null)])
+  return data
+}
+async function loadUsers() { try { state.users = await withDirectory('/users'); renderUsers() } catch (error) { notice(error.message, true) } }
+function userGroups(user) {
+  const fromDirectory = qqDirectory.members.get(String(user.userId))
+  return [...new Set([...Object.keys(user.groupFavorability || {}), ...Object.keys(user.groupNicknames || {}), ...(fromDirectory?.keys() || [])])].filter(Boolean).sort()
+}
 function populateGroupFilter() {
-  const select = $('#userGroupFilter'); const selected = select.value || 'all'; const groupIds = [...new Set(state.users.flatMap((user) => groupFavorabilityEntries(user).map(([groupId]) => groupId)))].sort((left, right) => left.localeCompare(right, 'zh-CN'))
-  select.innerHTML = `<option value="all">全部好感度</option><option value="private">私聊好感度</option>${groupIds.length ? `<optgroup label="群聊好感度">${groupIds.map((groupId) => `<option value="group:${escapeHtml(groupId)}">群 ${escapeHtml(groupId)}</option>`).join('')}</optgroup>` : ''}`
-  select.value = [...select.options].some((option) => option.value === selected) ? selected : 'all'
+  const select = $('#userGroupFilter')
+  const selected = select.value || 'all'
+  const groups = [...new Set(state.users.flatMap(userGroups))].sort()
+  const options = groups.map(id => `<option value="group:${escapeHtml(id)}">${escapeHtml(qqDirectory.label('group',id))}</option>`).join('')
+  select.innerHTML = '<option value="all">全部好感度</option><option value="private">私聊好感度</option>' + (options ? '<optgroup label="群聊好感度">' + options + '</optgroup>' : '')
+  select.value = [...select.options].some(option => option.value === selected) ? selected : 'all'
 }
 function selectedFavorability() { return $('#userGroupFilter').value || 'all' }
-function userMatchesFavorability(user, filter) { return !filter.startsWith('group:') || groupFavorabilityEntries(user).some(([groupId]) => groupId === filter.slice('group:'.length)) }
-function favorabilityHtml(user, filter) {
-  const privateValue = Number.isFinite(Number(user.privateFavorability)) ? Number(user.privateFavorability) : '—'
-  if (filter === 'private') return `私聊好感 ${privateValue}/100`
-  if (filter.startsWith('group:')) { const groupId = filter.slice('group:'.length); const value = groupFavorabilityEntries(user).find(([id]) => id === groupId)?.[1]; return `群 ${escapeHtml(groupId)} 好感 ${Number(value)}/100` }
-  const groups = groupFavorabilityEntries(user); return `私聊好感 ${privateValue}/100<br>${groups.length ? `群聊好感：${groups.map(([groupId, value]) => `群 ${escapeHtml(groupId)} ${Number(value)}/100`).join(' · ')}` : '群聊好感：暂无记录'}`
+function userName(user, filter) {
+  if (filter.startsWith('group:')) {
+    const group = filter.slice(6)
+    return qqDirectory.name('member',user.userId,group,user.groupNicknames?.[group])
+  }
+  const fallback = filter === 'private' && userGroups(user).length ? '' : user.username
+  return qqDirectory.name('private',user.userId,'',fallback)
 }
-function visibleUsers() { const q = $('#userSearch').value.trim().toLowerCase(); const filter = selectedFavorability(); return state.users.filter((user) => userMatchesFavorability(user, filter) && (!q || `${user.userId}${user.username}${Object.keys(user.groupFavorability || {}).join('')}`.toLowerCase().includes(q))) }
+function favorabilityHtml(user, filter) {
+  const score = value => value != null && Number.isFinite(Number(value)) ? Number(value) + '/100' : '未记录'
+  const privateScore = '私聊好感 ' + score(user.privateFavorability)
+  if (filter === 'private') return privateScore
+  const groups = filter.startsWith('group:') ? [filter.slice(6)] : userGroups(user)
+  const entries = groups.map(id => {
+    const group = qqDirectory.label('group',id)
+    const nickname = qqDirectory.name('member',user.userId,id,user.groupNicknames?.[id])
+    return escapeHtml(group + ' / ' + nickname) + '　好感 ' + score(user.groupFavorability?.[id])
+  })
+  return filter === 'all' ? [privateScore, ...(entries.length ? entries : ['群聊好感：暂无记录'])].join('<br>') : entries.join('<br>')
+}
+function visibleUsers() {
+  const query = $('#userSearch').value.trim().toLowerCase()
+  const filter = selectedFavorability()
+  return state.users.filter(user => {
+    const groups = userGroups(user)
+    if (filter.startsWith('group:') && !groups.includes(filter.slice(6))) return false
+    if (!query) return true
+    const group = filter.startsWith('group:') ? filter.slice(6) : ''
+    const labels = [user.userId,userName(user,filter)]
+    for (const id of group ? [group] : filter === 'all' ? groups : []) {
+      labels.push(qqDirectory.label('group',id),qqDirectory.name('member',user.userId,id,user.groupNicknames?.[id]))
+    }
+    return labels.some(label => String(label).toLowerCase().includes(query))
+  })
+}
 function syncUserSelectionControls(users = visibleUsers()) {
   const ids = users.map((user) => String(user.userId)); const selected = ids.filter((id) => state.selectedUsers.has(id)); const select = $('#selectVisibleUsers'); const remove = $('#deleteSelectedUsers')
   select.textContent = ids.length && selected.length === ids.length ? '取消全选当前结果' : '全选当前结果'; select.disabled = !ids.length
@@ -222,11 +442,11 @@ function syncUserSelectionControls(users = visibleUsers()) {
 function renderUsers() {
   populateGroupFilter(); const users = visibleUsers(); const currentIds = new Set(state.users.map((user) => String(user.userId))); state.selectedUsers = new Set([...state.selectedUsers].filter((id) => currentIds.has(id)))
   $('#userCount').textContent = `${users.length} / ${state.users.length} 位用户`; const filter = selectedFavorability()
-  $('#userList').innerHTML = users.map((user) => { const id = String(user.userId); return `<div class="table-row user-row"><strong><label class="user-select"><input type="checkbox" class="user-checkbox" data-id="${escapeHtml(id)}" ${state.selectedUsers.has(id) ? 'checked' : ''}>${escapeHtml(user.username || '未记录')}</label><br><span>${escapeHtml(id)}</span></strong><span class="user-favorability">${favorabilityHtml(user, filter)}</span><span>${escapeHtml(user.location || '未设置位置')} · ${user.p || 0} p</span><button class="ghost delete-user" data-id="${escapeHtml(id)}">删除</button></div>` }).join('') || '<div class="empty">没有匹配用户</div>'
+  $('#userList').innerHTML = users.map((user) => { const id = String(user.userId); return `<div class="table-row user-row"><strong><label class="user-select"><input type="checkbox" class="user-checkbox" data-id="${escapeHtml(id)}" ${state.selectedUsers.has(id) ? 'checked' : ''}>${escapeHtml(userName(user,filter))}</label><br><span>${escapeHtml(id)}</span></strong><span class="user-favorability">${favorabilityHtml(user, filter)}</span><span>${escapeHtml(user.location || '未设置位置')} · ${user.p || 0} p</span><button class="ghost delete-user" data-id="${escapeHtml(id)}">删除</button></div>` }).join('') || '<div class="empty">没有匹配用户</div>'
   $$('.user-checkbox').forEach((input) => { input.onchange = () => { if (input.checked) state.selectedUsers.add(input.dataset.id); else state.selectedUsers.delete(input.dataset.id); syncUserSelectionControls(users) } }); $$('.delete-user').forEach((button) => button.onclick = () => deleteUser(button.dataset.id)); syncUserSelectionControls(users)
 }
-async function deleteUser(id) { if (!confirm(`确定删除用户 ${id} 的资料吗？`)) return; try { await api(`/users/${id}`, { method: 'DELETE' }); await loadUsers(); notice('用户已删除') } catch (error) { notice(error.message, true) } }
-async function deleteSelectedUsers() { const ids = [...state.selectedUsers]; if (!ids.length || !confirm(`确定批量删除选中的 ${ids.length} 位用户吗？此操作不可撤销。`)) return; try { const result = await api('/users', { method: 'DELETE', body: JSON.stringify({ userIds: ids }) }); state.selectedUsers.clear(); await loadUsers(); notice(`已删除 ${result.removed} 位用户`) } catch (error) { notice(error.message, true) } }
+async function deleteUser(id) { const user = state.users.find(item => String(item.userId) === id); const label = user ? userName(user, selectedFavorability()) + ' · ' + id : id; if (!await confirmAction(`确定删除用户 ${label} 的资料吗？`)) return; try { await api(`/users/${encodeURIComponent(id)}`, { method: 'DELETE' }); await loadUsers(); notice('用户已删除') } catch (error) { notice(error.message, true) } }
+async function deleteSelectedUsers() { const ids = [...state.selectedUsers]; if (!ids.length || !await confirmAction(`确定批量删除选中的 ${ids.length} 位用户吗？此操作不可撤销。`)) return; try { const result = await api('/users', { method: 'DELETE', body: JSON.stringify({ userIds: ids }) }); state.selectedUsers.clear(); await loadUsers(); notice(`已删除 ${result.removed} 位用户`) } catch (error) { notice(error.message, true) } }
 function shanghaiInputDate(value, includeTime = true) {
   const values = {}; new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', ...(includeTime ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : {}) }).formatToParts(new Date(value)).forEach((part) => { if (part.type !== 'literal') values[part.type] = part.value })
   return `${values.year}-${values.month}-${values.day}${includeTime ? `T${values.hour}:${values.minute}` : ''}`
@@ -255,37 +475,37 @@ function openReminderEditor(task) {
 function closeReminderEditor() { state.editingReminderId = null; $('#reminderForm').reset(); $('#reminderEditor').hidden = true; toggleReminderCycleFields() }
 async function loadReminders() {
   try {
-    state.reminders = await api('/reminders'); const items = state.reminders
-    $('#reminderList').innerHTML = items.map((t) => `<div class="table-row reminder-row"><strong>${escapeHtml(t.username || t.userId)}<br><span>${escapeHtml(t.userId)}</span></strong><span>${escapeHtml(reminderScheduleLabel(t))}<br><small>下次：${escapeHtml(new Date(t.dueAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }))}</small></span><span>${escapeHtml(t.content)}</span><div class="table-actions"><button class="ghost edit-reminder" data-id="${escapeHtml(t.id)}">编辑</button><button class="ghost delete-reminder" data-id="${escapeHtml(t.id)}">取消</button></div></div>`).join('') || '<div class="empty">没有待发提醒</div>'
+    state.reminders = await withDirectory('/reminders'); const items = state.reminders
+    $('#reminderList').innerHTML = items.map((t) => `<div class="table-row reminder-row"><strong>${escapeHtml(qqDirectory.name('private',t.userId,'',t.username))}<br><span>${escapeHtml(t.userId)}</span></strong><span>${escapeHtml(reminderScheduleLabel(t))}<br><small>下次：${escapeHtml(new Date(t.dueAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }))}</small></span><span>${escapeHtml(t.content)}</span><div class="table-actions"><button class="ghost edit-reminder" data-id="${escapeHtml(t.id)}">编辑</button><button class="ghost delete-reminder" data-id="${escapeHtml(t.id)}">取消</button></div></div>`).join('') || '<div class="empty">没有待发提醒</div>'
     $$('.edit-reminder').forEach((button) => { button.onclick = () => { const task = state.reminders.find((item) => item.id === button.dataset.id); if (task) openReminderEditor(task) } })
-    $$('.delete-reminder').forEach((button) => { button.onclick = async () => { if (!confirm('确定取消这条提醒吗？')) return; try { await api(`/reminders/${button.dataset.id}`, { method: 'DELETE' }); if (state.editingReminderId === button.dataset.id) closeReminderEditor(); await loadReminders(); notice('提醒已取消') } catch (error) { notice(error.message, true) } } })
+    $$('.delete-reminder').forEach((button) => { button.onclick = async () => { if (!await confirmAction('确定取消这条提醒吗？')) return; try { await api(`/reminders/${button.dataset.id}`, { method: 'DELETE' }); if (state.editingReminderId === button.dataset.id) closeReminderEditor(); await loadReminders(); notice('提醒已取消') } catch (error) { notice(error.message, true) } } })
   } catch (error) { notice(error.message, true) }
 }
 function installScheduledTaskConsole() {
   const page = $('#page-features')
-  page.insertAdjacentHTML('beforeend', `<div class="grid two scheduled-task-grid"><article class="card form-card"><div class="card-head"><div><h3>定时发送任务</h3><p>管理后台可向指定 QQ 或群聊定时发送文字和图片。</p></div></div><form id="scheduledTaskForm"><div class="form-grid"><label>发送对象<select id="scheduledTaskTargetType"><option value="private">指定 QQ</option><option value="group">指定群聊</option></select></label><label id="scheduledTaskTargetLabel">目标 QQ 号<input id="scheduledTaskTargetId" inputmode="numeric" pattern="[0-9]{5,}" required></label><label class="full">消息内容（可留空）<textarea id="scheduledTaskContent" rows="3" placeholder="至少填写消息内容或添加一张图片"></textarea></label><label class="full">图片链接（每行一张，可留空）<textarea id="scheduledTaskImages" rows="3" placeholder="https://example.com/image.png"></textarea></label><label>或从本机选择图片<input id="scheduledTaskFiles" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple></label><label>下次发送时间<input id="scheduledTaskDueAt" type="datetime-local" required></label><label>循环周期<select id="scheduledTaskCycle"><option value="">仅一次</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option></select></label><fieldset class="full reminder-weekdays" id="scheduledTaskWeekdays" hidden><legend>每周发送日</legend><label><input type="checkbox" value="1">周一</label><label><input type="checkbox" value="2">周二</label><label><input type="checkbox" value="3">周三</label><label><input type="checkbox" value="4">周四</label><label><input type="checkbox" value="5">周五</label><label><input type="checkbox" value="6">周六</label><label><input type="checkbox" value="7">周日</label></fieldset><label id="scheduledTaskMonthDayLabel" hidden>每月几日（1~31，多个用逗号分隔）<input id="scheduledTaskMonthDay" type="text" placeholder="如 1,15" inputmode="numeric"></label><label id="scheduledTaskUntilLabel" hidden>循环截止日期（包含当日）<input id="scheduledTaskUntil" type="date"></label></div><div class="actions"><button class="primary" type="submit" id="scheduledTaskSubmit">创建定时任务</button><button class="ghost" type="button" id="cancelScheduledTaskEdit" hidden>取消编辑</button></div></form></article><article class="card"><div class="card-head"><div><h3>待发送定时任务</h3><p>到点通过 NapCat 发送；失败会按当前设置重试。</p></div><button class="ghost" id="loadScheduledTasks">刷新</button></div><div id="scheduledTaskList" class="table"></div></article></div>`)
+  page.insertAdjacentHTML('beforeend', `<div class="grid two scheduled-task-grid"><article class="card form-card"><div class="card-head"><div><h3>定时发送任务</h3><p>从「连接设置」复制私聊或群聊 OpenID。</p></div></div><form id="scheduledTaskForm"><div class="form-grid"><label>发送对象<select id="scheduledTaskTargetType"><option value="private">私聊用户</option><option value="group">指定群聊</option></select></label><label id="scheduledTaskTargetLabel">用户 OpenID<input id="scheduledTaskTargetId" pattern="[A-Fa-f0-9]{32}" title="请输入从连接设置复制的 32 位 OpenID" autocomplete="off" spellcheck="false" required></label><label class="full">消息内容（可留空）<textarea id="scheduledTaskContent" rows="3" placeholder="至少填写消息内容或添加一张图片"></textarea></label><label class="full">图片链接（每行一张，可留空）<textarea id="scheduledTaskImages" rows="3" placeholder="https://example.com/image.png"></textarea></label><label>或从本机选择图片<input id="scheduledTaskFiles" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple></label><label>下次发送时间<input id="scheduledTaskDueAt" type="datetime-local" required></label><label>循环周期<select id="scheduledTaskCycle"><option value="">仅一次</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option></select></label><fieldset class="full reminder-weekdays" id="scheduledTaskWeekdays" hidden><legend>每周发送日</legend><label><input type="checkbox" value="1">周一</label><label><input type="checkbox" value="2">周二</label><label><input type="checkbox" value="3">周三</label><label><input type="checkbox" value="4">周四</label><label><input type="checkbox" value="5">周五</label><label><input type="checkbox" value="6">周六</label><label><input type="checkbox" value="7">周日</label></fieldset><label id="scheduledTaskMonthDayLabel" hidden>每月几日（1~31，多个用逗号分隔）<input id="scheduledTaskMonthDay" type="text" placeholder="如 1,15" inputmode="numeric"></label><label id="scheduledTaskUntilLabel" hidden>循环截止日期（包含当日）<input id="scheduledTaskUntil" type="date"></label></div><div class="actions"><button class="primary" type="submit" id="scheduledTaskSubmit">创建定时任务</button><button class="ghost" type="button" id="cancelScheduledTaskEdit" hidden>取消编辑</button></div></form></article><article class="card"><div class="card-head"><div><h3>待发送定时任务</h3><p>主动发送受 QQ 平台的可达性、接收设置和频率限制。</p></div><button class="ghost" id="loadScheduledTasks">刷新</button></div><div id="scheduledTaskList" class="table"></div></article></div>`)
 }
 function toggleScheduledTaskCycleFields() {
   const cycle = $('#scheduledTaskCycle').value
   $('#scheduledTaskWeekdays').hidden = cycle !== 'weekly'; $('#scheduledTaskMonthDayLabel').hidden = cycle !== 'monthly'; $('#scheduledTaskUntilLabel').hidden = !cycle
   $('#scheduledTaskMonthDay').required = cycle === 'monthly'
 }
-function scheduledTaskTargetLabel() { $('#scheduledTaskTargetLabel').firstChild.textContent = $('#scheduledTaskTargetType').value === 'group' ? '目标群号' : '目标 QQ 号' }
+function scheduledTaskTargetLabel() { updateIdentityInput($('#scheduledTaskTargetId')); $('#scheduledTaskTargetLabel').firstChild.textContent = $('#scheduledTaskTargetType').value === 'group' ? '群 OpenID' : '用户 OpenID' }
 function taskImages(task) { return (task.images || []).join('\n') }
 function openScheduledTaskEditor(task) {
-  state.editingScheduledTaskId = task.id; $('#scheduledTaskTargetType').value = task.target?.type || 'private'; scheduledTaskTargetLabel(); $('#scheduledTaskTargetId').value = task.target?.id || ''; $('#scheduledTaskContent').value = task.content || ''; $('#scheduledTaskImages').value = taskImages(task); $('#scheduledTaskFiles').value = ''; $('#scheduledTaskDueAt').value = shanghaiInputDate(task.dueAt)
+  state.editingScheduledTaskId = task.id; $('#scheduledTaskTargetType').value = task.target?.type || 'private'; scheduledTaskTargetLabel(); $('#scheduledTaskTargetId').value = task.target?.id || ''; updateIdentityInput($('#scheduledTaskTargetId')); $('#scheduledTaskContent').value = task.content || ''; $('#scheduledTaskImages').value = taskImages(task); $('#scheduledTaskFiles').value = ''; $('#scheduledTaskDueAt').value = shanghaiInputDate(task.dueAt)
   const recurrence = task.recurrence || {}; $('#scheduledTaskCycle').value = recurrence.kind || ''; $$('#scheduledTaskWeekdays input').forEach((input) => { input.checked = (recurrence.weekdays || []).map(Number).includes(Number(input.value)) }); $('#scheduledTaskMonthDay').value = recurrence.kind === 'monthly' ? reminderMonthDays(recurrence).join(', ') : ''; $('#scheduledTaskUntil').value = recurrence.until ? shanghaiInputDate(recurrence.until, false) : ''; toggleScheduledTaskCycleFields(); $('#scheduledTaskSubmit').textContent = '保存修改'; $('#cancelScheduledTaskEdit').hidden = false; $('#scheduledTaskForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
 }
 function closeScheduledTaskEditor() {
   state.editingScheduledTaskId = null; $('#scheduledTaskForm').reset(); $('#scheduledTaskSubmit').textContent = '创建定时任务'; $('#cancelScheduledTaskEdit').hidden = true; scheduledTaskTargetLabel(); toggleScheduledTaskCycleFields()
 }
-function scheduledTaskScheduleLabel(task) { return `${task.target?.type === 'group' ? '群聊' : 'QQ'} ${task.target?.id || '—'} · ${reminderScheduleLabel(task)}` }
+function scheduledTaskScheduleLabel(task) { return `${task.target?.type === 'group' ? '群聊' : '私聊'} ${qqDirectory.label(task.target?.type,task.target?.id || '—')} · ${reminderScheduleLabel(task)}` }
 async function loadScheduledTasks() {
   try {
-    state.scheduledTasks = await api('/scheduled-tasks')
+    state.scheduledTasks = await withDirectory('/scheduled-tasks')
     $('#scheduledTaskList').innerHTML = state.scheduledTasks.map((task) => `<div class="table-row scheduled-task-row"><strong>${escapeHtml(scheduledTaskScheduleLabel(task))}<br><small>下次：${escapeHtml(new Date(task.dueAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }))}</small></strong><span>${escapeHtml(task.content || '（仅图片）')}${task.images?.length ? `<br><small>含 ${task.images.length} 张图片</small>` : ''}</span><div class="table-actions"><button class="ghost edit-scheduled-task" data-id="${escapeHtml(task.id)}">编辑</button><button class="ghost delete-scheduled-task" data-id="${escapeHtml(task.id)}">删除</button></div></div>`).join('') || '<div class="empty">没有待发送定时任务</div>'
     $$('.edit-scheduled-task').forEach((button) => { button.onclick = () => { const task = state.scheduledTasks.find((item) => item.id === button.dataset.id); if (task) openScheduledTaskEditor(task) } })
-    $$('.delete-scheduled-task').forEach((button) => { button.onclick = async () => { if (!confirm('确定删除这条定时任务吗？')) return; try { await api(`/scheduled-tasks/${button.dataset.id}`, { method: 'DELETE' }); if (state.editingScheduledTaskId === button.dataset.id) closeScheduledTaskEditor(); await loadScheduledTasks(); notice('定时任务已删除') } catch (error) { notice(error.message, true) } } })
+    $$('.delete-scheduled-task').forEach((button) => { button.onclick = async () => { if (!await confirmAction('确定删除这条定时任务吗？')) return; try { await api(`/scheduled-tasks/${button.dataset.id}`, { method: 'DELETE' }); if (state.editingScheduledTaskId === button.dataset.id) closeScheduledTaskEditor(); await loadScheduledTasks(); notice('定时任务已删除') } catch (error) { notice(error.message, true) } } })
   } catch (error) { notice(error.message, true) }
 }
 function readTaskImage(file) {
@@ -302,7 +522,25 @@ async function scheduledTaskPayload() {
   const localImages = await Promise.all(files.map(readTaskImage))
   return { targetType: $('#scheduledTaskTargetType').value, targetId: $('#scheduledTaskTargetId').value.trim(), content: $('#scheduledTaskContent').value, images: [...urls, ...localImages], dueAt: $('#scheduledTaskDueAt').value, recurrence }
 }
-async function loadMemories() { try { const items = await api('/memories'); $('#memoryList').innerHTML = items.sort((a, b) => b.entries - a.entries).map((item) => `<div class="table-row"><strong>${escapeHtml(item.file)}</strong><span>${item.entries} 条记忆</span><span>本地 RAG</span><button class="ghost delete-memory" data-file="${encodeURIComponent(item.file)}">删除</button></div>`).join('') || '<div class="empty">暂无 RAG 记忆</div>'; $$('.delete-memory').forEach((b) => b.onclick = async () => { if (!confirm('确定删除这个记忆文件吗？')) return; await api(`/memories/rag/${b.dataset.file}`, { method: 'DELETE' }); loadMemories() }) } catch (error) { notice(error.message, true) } }
+async function loadMemories() {
+  memoriesRequest?.abort()
+  const request = new AbortController()
+  memoriesRequest = request
+  const type = $('#memoryFileType').value
+  const scope = $('#memoryFileScope').value
+  const params = new URLSearchParams({ type })
+  if (scope) params.set('scope', scope)
+  const scopeLabels = new Map([['private', '私聊'], ['group', '群聊'], ['other', '其他']])
+  const unit = type === 'rag' ? '记忆' : '消息'
+  const list = $('#memoryList')
+  list.textContent = '正在加载…'
+  try {
+    const items = await withDirectory(`/memories?${params}`, { signal: request.signal })
+    list.innerHTML = items.sort((a, b) => b.entries - a.entries).map(({ file, entries, scope }) => `<div class="table-row memory-row"><strong>${escapeHtml(qqDirectory.memoryLabel(file) || file)}${qqDirectory.memoryLabel(file) ? '<br><small>' + escapeHtml(file) + '</small>' : ''}</strong><span>${escapeHtml(entries)} 条${unit}</span><span>${scopeLabels.get(scope) || '其他'}</span>${type === 'rag' ? `<button class="ghost" data-memory-file="${encodeURIComponent(file)}">删除</button>` : '<span></span>'}</div>`).join('') || '<div class="empty">没有符合筛选条件的记录。</div>'
+  } catch (error) {
+    if (!request.signal.aborted) list.textContent = `加载失败。${error.message}`
+  }
+}
 
 async function loadKnowledgeBase() {
   try {
@@ -311,7 +549,7 @@ async function loadKnowledgeBase() {
     $('#knowledgeStats').textContent = `${data.sources.length} 个来源 · 启用 ${active} 个 · ${data.chunks} 个检索片段${data.enabled ? '' : ' · 总开关已停用'}`
     $('#knowledgeList').innerHTML = data.sources.map((item) => { const enabled = item.enabled !== false; return `<div class="table-row"><strong>${escapeHtml(item.title)}<br><span>${escapeHtml(item.sourceUrl || 'JSON 文件导入')}</span></strong><span>${item.chunks} 个片段</span><span>${new Date(item.importedAt).toLocaleString('zh-CN', { hour12: false })}</span><div class="table-actions"><label class="toggle" title="是否参与检索"><input type="checkbox" class="knowledge-enabled" data-id="${encodeURIComponent(item.id)}" ${enabled ? 'checked' : ''}><span></span>启用</label><button class="ghost delete-knowledge" data-id="${encodeURIComponent(item.id)}">删除</button></div></div>` }).join('') || '<div class="empty">还没有知识库内容。可导入网页链接或 JSON 文件。</div>'
     $$('.knowledge-enabled').forEach((input) => { input.onchange = async () => { try { const result = await api(`/knowledge-base/${input.dataset.id}`, { method: 'PUT', body: JSON.stringify({ enabled: input.checked }) }); await loadKnowledgeBase(); notice(result.enabled ? '已启用该来源参与检索' : '已停用该来源参与检索') } catch (error) { notice(error.message, true); await loadKnowledgeBase() } } })
-    $$('.delete-knowledge').forEach((button) => button.onclick = async () => { if (!confirm('确定删除这个知识库来源吗？')) return; try { await api(`/knowledge-base/${button.dataset.id}`, { method: 'DELETE' }); await loadKnowledgeBase(); notice('知识库来源已删除') } catch (error) { notice(error.message, true) } })
+    $$('.delete-knowledge').forEach((button) => button.onclick = async () => { if (!await confirmAction('确定删除这个知识库来源吗？')) return; try { await api(`/knowledge-base/${button.dataset.id}`, { method: 'DELETE' }); await loadKnowledgeBase(); notice('知识库来源已删除') } catch (error) { notice(error.message, true) } })
   } catch (error) { notice(error.message, true) }
 }
 async function importKnowledgeUrl() {
@@ -346,13 +584,35 @@ async function updateCourses() {
 }
 
 const featureConsole = installFeatureConsole({ $, $$, api, notice, escapeHtml, loadCourses })
+const researchConsole = installResearchConsole({ $, $$, api, escapeHtml, go, titles, qqDirectory, ensureDirectory })
 installScheduledTaskConsole()
+for (const [selector,type] of [['[data-path="bot.superAdmin"]','private'], ['[data-path="extras.warningGroup"]','group'], ['[data-path="extras.warningAdmin"]','warning-member'], ['#scheduledTaskTargetId','scheduled']]) bindIdentityInput($(selector),type)
+$('[data-path="extras.warningGroup"]').addEventListener('input', () => updateIdentityInput($('[data-path="extras.warningAdmin"]')))
+$('#qqTargetDirectory').addEventListener('click',copyTargetId)
+$('#qqTargetDirectory').addEventListener('submit',saveTargetName)
+$('#navToggle').onclick = () => setMenuOpen($('#navToggle').getAttribute('aria-expanded') !== 'true')
+$('.sidebar').onkeydown = event => {
+  if (event.key === 'Escape' && $('.sidebar').classList.contains('is-open')) {
+    setMenuOpen(false)
+    $('#navToggle').focus()
+  }
+}
 $('#nav').onclick = (event) => { const button = event.target.closest('button[data-page]'); if (button) go(button.dataset.page) }
-$('#save').onclick = async () => { try { state.config = await api('/config', { method: 'PUT', body: JSON.stringify(collectConfig()) }); fillConfig(); notice('设置已保存，相关服务会自动应用') } catch (error) { notice(error.message, true) } }
-$('#refresh').onclick = async () => { await load(); if (document.body.dataset.page === 'schedule') await loadCourses() }
-$('#reconnect').onclick = async () => { try { await api('/napcat/reconnect', { method: 'POST' }); notice('正在重新连接 NapCat') } catch (error) { notice(error.message, true) } }
+$('#save').onclick = async () => { try { state.config = await api('/config', { method: 'PUT', body: JSON.stringify(collectConfig()) }); fillConfig(); renderStatus(); notice('设置已保存，相关服务会自动应用'); if (document.body.dataset.page === 'connection') await loadQQTargets() } catch (error) { notice(error.message, true) } }
+$('#refresh').onclick = async () => { await load(); go(document.body.dataset.page) }
+$('#reconnect').onclick = async () => { try { await api('/qq/reconnect', { method: 'POST' }); notice('正在重新连接 QQ 官方网关') } catch (error) { notice(error.message, true) } }
+$('#loadQQTargets').onclick = loadQQTargets
 $('#testAi').onclick = async () => { try { const result = await api('/test-ai', { method: 'POST', body: JSON.stringify({}) }); notice(`AI 返回：${result.content}`) } catch (error) { notice(error.message, true) } }
 $('#loadReminders').onclick = loadReminders; $('#loadMemories').onclick = loadMemories; $('#loadKnowledgeBase').onclick = loadKnowledgeBase; $('#importKnowledgeUrl').onclick = importKnowledgeUrl; $('#importKnowledgeFile').onclick = importKnowledgeFile; $('#userSearch').oninput = renderUsers; $('#userGroupFilter').onchange = () => { state.selectedUsers.clear(); renderUsers() }; $('#selectVisibleUsers').onclick = () => { const users = visibleUsers(); const ids = users.map((user) => String(user.userId)); const allSelected = ids.length && ids.every((id) => state.selectedUsers.has(id)); for (const id of ids) { if (allSelected) state.selectedUsers.delete(id); else state.selectedUsers.add(id) } renderUsers() }; $('#deleteSelectedUsers').onclick = deleteSelectedUsers
+$('#memoryFileType').onchange = loadMemories
+$('#memoryFileScope').onchange = loadMemories
+$('#memoryList').onclick = async (event) => {
+  const button = event.target.closest('button[data-memory-file]')
+  if (!button || !await confirmAction('确定删除这个记忆文件吗？')) return
+  button.disabled = true
+  try { await api(`/memories/rag/${button.dataset.memoryFile}`, { method: 'DELETE' }); await loadMemories() }
+  catch (error) { notice(error.message, true); button.disabled = false }
+}
 $('#reminderCycle').onchange = toggleReminderCycleFields; $('#cancelReminderEdit').onclick = closeReminderEditor
 $('#reminderForm').onsubmit = async (event) => {
   event.preventDefault(); if (!state.editingReminderId) return

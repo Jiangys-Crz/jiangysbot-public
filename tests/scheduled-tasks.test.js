@@ -40,3 +40,36 @@ test('定时任务发送失败后按配置保留并等待重试', async (t) => {
   assert.equal(service.tasks[0].attempts, 1)
   assert.equal(service.tasks[0].retryAt, '2026-09-08T00:01:00.000Z')
 })
+
+test('QQ 多段定时任务保存逐段进度，恢复后只重发失败的图片', async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'jiangysbot-scheduled-task-'))
+  t.after(() => fs.rm(directory, { recursive: true, force: true }))
+  const file = path.join(directory, 'scheduled-tasks.json')
+  const targetId = '0123456789ABCDEF0123456789ABCDEF'
+  const config = { value: { qq: {}, scheduledTasks: { enabled: true, retryIntervalSeconds: 60 } } }
+  const sent = []
+  let imageFails = true
+  const adapter = { async sendGroup(id, message) {
+    assert.equal(id, targetId)
+    assert.equal(message.length, 1)
+    const { type } = message[0]
+    if (type === 'image' && imageFails) throw new Error('临时发送失败')
+    sent.push(type)
+  } }
+  const service = new ScheduledTaskService(config, adapter, logger, { file })
+  const now = Date.parse('2026-09-09T00:00:00.000Z')
+  const input = { targetType: 'group', targetId, content: '早安', images: ['https://example.com/morning.png'], dueAt: '2026-09-09T08:00' }
+  assert.equal(scheduledTaskInput(input, new Date(now - 3600000), true).target.id, targetId)
+  assert.throws(() => scheduledTaskInput({ ...input, targetId: '12345' }, new Date(now - 3600000), true), /群 OpenID/)
+  service.tasks = [{ id: 'task', target: { type: 'group', id: targetId }, content: input.content, images: input.images, dueAt: new Date(now).toISOString() }]
+  await service.tick(now)
+  assert.deepEqual(sent, ['text'])
+  const saved = JSON.parse(await fs.readFile(file, 'utf8'))
+  assert.equal(saved[0].deliveredParts, 1)
+  const restarted = new ScheduledTaskService(config, adapter, logger, { file })
+  restarted.tasks = saved
+  imageFails = false
+  await restarted.tick(now + 60000)
+  assert.deepEqual(sent, ['text', 'image'])
+  assert.deepEqual(restarted.tasks, [])
+})

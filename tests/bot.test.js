@@ -92,6 +92,179 @@ test('help 仅列出启用且用户可用或可申请的功能，并强制单条
   assert.equal(replyArgs[3], false)
 })
 
+test('QQ 固定指令在私聊和 @ 群聊中按规则路由，未注册指令不进入 AI', async () => {
+  const userId = 'DEADBEEF0123456789AABBCCDDEEFF00'
+  const groupId = '0123456789ABCDEF0123456789ABCDEF'
+  const config = { value: structuredClone(defaults) }
+  config.value.bot.privateAllowUsers = ['12345:旧账号']
+  config.value.courses.enabled = true
+  const store = { increment: async () => {}, addContext() {}, appendConversation: async () => {} }
+  const logger = { info() {}, warn() {}, error(error) { throw new Error(error) } }
+  const bot = new JiangysBot(config, store, {}, logger, {})
+  const calls = []
+  bot.ai = { classifyIntent: async () => assert.fail('固定指令不应进入 AI 意图识别') }
+  bot.reply = async (_event, message) => calls.push(message)
+  bot.handleHelp = async () => calls.push('help')
+  bot.handleCourse = async (_event, query) => { calls.push(query); return true }
+  bot.handleWeather = async (_event, _text, _decision, query) => { calls.push([query.city, query.dayOffset, query.rangeDays]); return true }
+  const event = { qqOfficial: true, post_type: 'message', message_type: 'private', user_id: userId, self_id: 'bot', sender: {} }
+  await bot.handleEvent({ ...event, message: '/id' })
+  await bot.handleEvent({ ...event, message: '/help' })
+  await bot.handleEvent({ ...event, message: '/unknown' })
+  await bot.handleEvent({ ...event, message: '/course 本周' })
+  await bot.handleEvent({ ...event, message: '/weather 上海 明天' })
+  await bot.handleEvent({ ...event, message: '/remindcancel' })
+  const group = { ...event, message_type: 'group', group_id: groupId }
+  await bot.handleEvent({ ...group, message: '/id' })
+  await bot.handleEvent({ ...group, message: [{ type: 'at', data: { qq: 'bot' } }, { type: 'text', data: { text: '/id' } }] })
+  assert.deepEqual(calls, [
+    `你的昵称：暂未获取\n你的私聊用户 OpenID：${userId}`, 'help', '可用指令请查看 /help。', '本周课程', ['上海', 1, 1], '用法：/remindcancel 1',
+    `群名：暂未获取\n群 OpenID：${groupId}\n你的群内昵称：暂未获取\n你的群成员 OpenID：${userId}`,
+  ])
+})
+
+test('直接和自然语言查询身份使用同一展示，群名、群内名和私聊名按来源隔离', async () => {
+  const person = 'A'.repeat(32), group = 'B'.repeat(32), otherGroup = 'C'.repeat(32), member = 'D'.repeat(32)
+  const config = {value:structuredClone(defaults)}
+  const replies = [], logs = [], lookups = []
+  const names = new Map([
+    ['private:'+person,'私聊小林'], ['group:'+group,'算法讨论'],
+    ['member:'+group+':'+person,'群内小林'],
+  ])
+  const adapter = {
+    targetName(type,id,groupId) { return names.get(type + ':' + (type === 'member' ? groupId + ':' : '') + id) || '' },
+    async resolveTargetName(type,id,groupId) {
+      lookups.push([type,id,groupId])
+      if (type === 'group' && id === otherGroup) return '第二讨论组'
+      throw new Error('QQ 未提供昵称')
+    },
+  }
+  const store = {
+    users:{[member]:{username:'私密备注',groupNicknames:{[otherGroup]:'另一群名字'}}},
+    addContext(){}, async appendConversation(){}, async increment(){},
+    groupFavorabilityRanking:()=>[{userId:member,username:'私密备注',value:60},{userId:person,username:'另一个名字',value:20}],
+  }
+  const bot = new JiangysBot(config,store,adapter,{info:(source,line)=>logs.push(line), warn(){}, error(_source,error){assert.fail(error)}},{})
+  bot.ai = {complete:async (_messages,options)=>{
+    assert.ok(options.tools.some(tool=>tool.function.name==='id'))
+    return [{function:{name:'id',arguments:'{}'}}]
+  }}
+  bot.reply = async (_event,message)=>replies.push(message)
+  const base = {post_type:'message',message_type:'private',qqOfficial:true,user_id:person,self_id:'bot',sender:{}}
+  const groupEvent = (gid,msg) => ({...base,message_type:'group',group_id:gid,message:[{type:'at',data:{qq:'bot'}},{type:'text',data:{text:msg}}]})
+  await bot.handleEvent({...base,message:'/id'})
+  assert.match(replies.at(-1),new RegExp('你的昵称：私聊小林\\n你的私聊用户 OpenID：'+person))
+  await bot.handleEvent(groupEvent(group,'我的群内昵称和这个群的 OpenID 是什么？'))
+  assert.equal(replies.at(-1),`群名：算法讨论\n群 OpenID：${group}\n你的群内昵称：群内小林\n你的群成员 OpenID：${person}`)
+  assert.ok(logs.some(line=>line.includes('群内小林') && line.includes('算法讨论')))
+  assert.equal(bot.sessionLabel(groupEvent(group,'/id')),'group:'+group)
+  assert.deepEqual(lookups,[])
+  await bot.handleEvent({...groupEvent(otherGroup,'/id'),sender:{nickname:'未知用户'}})
+  assert.match(replies.at(-1),/群名：第二讨论组/)
+  assert.match(replies.at(-1),/群内昵称：暂未获取/)
+  assert.deepEqual(lookups,[['member',person,otherGroup],['group',otherGroup,undefined]])
+  await bot.handleEvent(groupEvent(group,'/rank'))
+  assert.match(replies.at(-1),/群内小林/)
+  assert.doesNotMatch(replies.at(-1),/私密备注|另一群名字|私聊小林/)
+  await bot.handleEvent(groupEvent(otherGroup,'/rank'))
+  assert.match(replies.at(-1),/另一群名字/)
+  assert.doesNotMatch(replies.at(-1),/私密备注|群内小林/)
+})
+
+test('QQ 群内收到设置提醒的请求时引导私聊，私聊使用当前 OpenID 建提醒', async () => {
+  const userId = 'DEADBEEF0123456789AABBCCDDEEFF00'
+  const config = { value: structuredClone(defaults) }
+  config.value.bot.privateAllowUsers = [`${userId}：备注包含 123456：2`]
+  config.value.reminders.enabled = true
+  config.value.reminders.requirePrivatePermission = true
+  const bot = new JiangysBot(config, {}, { call: () => assert.fail('官方私聊无需查询好友列表') }, { info() {}, warn() {} }, {})
+  const replies = []; const recipients = []
+  bot.reply = async (_event, message) => replies.push(message)
+  bot.reminders.add = async (event, task) => { recipients.push(event.user_id); return { ...task, dueAt: task.dueAt.toISOString() } }
+  const event = { qqOfficial: true, message_type: 'private', user_id: userId, self_id: 'bot', sender: {} }
+  assert.equal(bot.privateAllowed(userId), true)
+  assert.equal(bot.privateAllowed(userId.toLowerCase()), false)
+  assert.equal(bot.privateAllowed('123456'), false)
+  assert.equal(bot.privateChatLimitFor(userId), 2)
+  await bot.handleSlashCommand({ ...event, message_type: 'group', message: [{ type: 'at', data: { qq: 'bot' } }] }, '/remind 10分钟后喝水')
+  await bot.handleSlashCommand(event, '/remind 10分钟后喝水')
+  assert.deepEqual(recipients, [userId])
+  assert.match(replies[0], /私聊.*\/remind/)
+  assert.match(replies[1], /^设好了，(?:今天|明天) \d\d:\d\d 提醒你喝水。$/)
+})
+
+test('凌晨用 /remind 开始后可用自然对话分别补日期和时间，只保存一次', async t => {
+  const at = Date.parse('2026-12-02T01:20:00+08:00')
+  t.mock.method(Date,'now',()=>at)
+  const userId = 'A'.repeat(32)
+  const config = {value:structuredClone(defaults)}
+  config.value.bot.privateAllowUsers = [userId]
+  const bot = new JiangysBot(config, {}, {}, {info(){},warn(){}}, {}, null, {trainingPlans:{list:()=>[]}})
+  const saved = [], replies = []
+  bot.reply = async (_,message)=>replies.push(message)
+  bot.ai = {async complete(_messages, options) {
+    if (options.tools) return [{function:{name:'remind',arguments:JSON.stringify({args:'2026-12-03 08:00 带借书证',continuation:true})}}]
+    if (options.label === '理解自主计划') return '{"action":"none"}'
+    if (options.label === '澄清提醒条件') return '现在是北京时间凌晨 01:20，你说的是今天（12月3日周四）还是明天（12月2日周三）？'
+    throw new Error('使用已保存的回执')
+  }}
+  bot.reminders.add = async (_,task)=>{saved.push(task); return {...task,id:'return'}}
+  const event = {qqOfficial:true, message_type:'private', user_id:userId, sender:{}, receivedAt:at}
+  await bot.handleSlashCommand({...event},'/remind 带借书证')
+  assert.match(replies.at(-1),/今天（12月2日周三）还是明天（12月3日周四）/)
+  assert.equal(saved.length,0)
+  await bot.runConversationTools({...event},'今天')
+  assert.equal(saved.length,0)
+  await Promise.all([bot.runConversationTools({...event},'早上八点'), bot.runConversationTools({...event},'早上八点')])
+  assert.equal(saved.length,1)
+  assert.equal(saved[0].content,'带借书证')
+  assert.equal(+saved[0].dueAt,Date.parse('2026-12-02T08:00:00+08:00'))
+  assert.equal(bot.reminderQuestions.has(userId),false)
+})
+
+test('固定管理指令只接受管理员本人的 QQ 私聊 OpenID', async () => {
+  const adminId = 'DEADBEEF0123456789AABBCCDDEEFF00'
+  const targetId = '0123456789ABCDEF0123456789ABCDEF'
+  const config = { value: structuredClone(defaults) }
+  config.value.bot.superAdmin = adminId
+  const bot = new JiangysBot(config, {}, {}, { info() {}, warn() {} }, {})
+  const replies = []; const commands = []
+  bot.reply = async (_event, message) => replies.push(message)
+  bot.handleReminder = async (_event, message) => { commands.push(message); return true }
+  const event = { qqOfficial: true, message_type: 'private', user_id: adminId }
+  await bot.handleSlashCommand({ ...event, message_type: 'group' }, '/broadcast 内容')
+  await bot.handleSlashCommand({ ...event, user_id: targetId }, '/addfact 内容')
+  await bot.handleSlashCommand(event, `/remindfor ${targetId} 明天8点交作业`)
+  assert.ok(replies.length === 2 && replies.every((reply) => reply.includes('系统管理员在私聊中使用')))
+  assert.deepEqual(commands, [`提醒：${targetId}，明天8点交作业`])
+})
+
+test('代设回执并列接收人私聊名和 OpenID，在群中拒绝时不读取私聊名称', async () => {
+  const admin = 'A'.repeat(32), target = 'B'.repeat(32), group = 'C'.repeat(32)
+  const config = {value:structuredClone(defaults)}
+  config.value.bot.superAdmin = admin
+  config.value.bot.privateAllowUsers = [admin,target]
+  const replies = [], lookedUp = []
+  const adapter = {
+    knownTargets:()=>({private:[{id:target}]}),
+    targetName(type,id) {
+      lookedUp.push([type,id])
+      return type === 'private' && id === target ? '收件人小周' : ''
+    },
+  }
+  const bot = new JiangysBot(config,{},adapter,{info(){},warn(){}},{})
+  bot.reminders = {allowed:()=>true, add:async (_event,parsed)=>parsed}
+  bot.ai = {complete:async ()=>{throw Error('测试无模型服务')}}
+  bot.reply = async (_event,content)=>replies.push(content)
+  const event = {qqOfficial:true,message_type:'private',user_id:admin,sender:{nickname:'管理员'}}
+  await bot.handleSlashCommand(event,`/remindfor ${target} 1分钟后喝水`)
+  assert.ok(replies.at(-1).includes('收件人小周（私聊 OpenID '+target+'）'))
+  lookedUp.length=0
+  await bot.handleReminder({...event,message_type:'group',group_id:group},`提醒：${target}，1分钟后喝水`)
+  assert.doesNotMatch(replies.at(-1),/收件人小周/)
+  assert.ok(lookedUp.every(([type])=>type!=='private'))
+})
+
 test('系统管理员只能为私聊白名单好友创建指定 QQ 的提醒', async () => {
   const replies = []; let added
   const config = { value: { bot: { superAdmin: '10001' }, reminders: { enabled: true }, napcat: { selfId: '100000003' } } }
@@ -106,7 +279,7 @@ test('系统管理员只能为私聊白名单好友创建指定 QQ 的提醒', a
   await bot.handleReminder(event, '提醒：20002，1分钟后喝水')
   assert.equal(added[2].userId, '20002')
   assert.equal(added[2].createdBy.userId, '10001')
-  assert.match(replies[0], /已为 QQ 20002 设置提醒/)
+  assert.match(replies[0], /设好了，(?:今天|明天) \d\d:\d\d 提醒 QQ 20002 喝水。/)
 
   added = undefined; replies.length = 0
   await bot.handleReminder(event, '提醒：30003，1分钟后喝水')

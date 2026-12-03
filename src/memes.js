@@ -5,13 +5,27 @@ import { DATA_DIR, cosine, ensureDir, localEmbedding, readJson, writeJson } from
 
 function invalid(message) { throw Object.assign(new Error(message), { status: 400 }) }
 
+const MOOD_EMOJI = [
+  [/庆祝|恭喜|好耶|撒花/, '🎉'], [/招呼|挥手|你好|再见/, '👋'],
+  [/大哭|流泪|委屈|难过|伤心/, '😢'], [/愤怒|生气|恼火/, '😠'],
+  [/疑惑|困惑|问号|思考/, '🤔'], [/震惊|惊讶|吃惊/, '😮'],
+  [/无语|无奈|尴尬/, '😅'], [/困倦|睡觉|晚安/, '😴'], [/点赞|赞同|支持/, '👍'],
+  [/爱心|喜欢|比心|亲亲/, '🥰'], [/开心|大笑|高兴|快乐/, '😄'],
+]
+
+export function memeEmoji(item) {
+  const text = [item?.name, ...(item?.tags || []), item?.meaning].filter(Boolean).join(' ')
+  const explicit = text.match(/\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})*(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})*)*/u)?.[0]
+  return explicit || MOOD_EMOJI.find(([pattern]) => pattern.test(text))?.[1] || '🙂'
+}
+
 // 发图记录仅供内部使用；兼容旧记录被模型复述、换行或截断的情况。
 export function stripMemeActions(value) {
   return String(value ?? '').replace(/[\[【［]\s*(?:已(?:经)?\s*)?(?:发送|发出)\s*(?:一(?:个|张)\s*)?表情包[^\]】］]*(?:[\]】］]|$)/gu, '').trim()
 }
 
 export function isMemeRequest(value) {
-  const text = String(value || '').replace(/\s+/gu, '')
+  const text = String(value || '').replace(/\s+/gu, '').replace(/小表情(?:包)?/gu, '表情包')
   if (!/(?:表情包|梗图|表情图)/u.test(text)) return false
   if (/(?:不用|不想看|不想要).{0,12}(?:表情包|梗图|表情图)/u.test(text)) return false
   if (/(?:不要|别|不用|不必|无需|禁止).{0,8}(?:发|来|丢|甩|用)/u.test(text)) return false

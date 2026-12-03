@@ -1,13 +1,13 @@
 import path from 'node:path'
-import { DATA_DIR, deepMerge, readJson, writeJson } from './utils.js'
+import { humanDelayDefaults } from './human-delay.js'
+import { DATA_DIR, deepMerge, isQQOpenId, readJson, writeJson } from './utils.js'
 
 export const CONFIG_FILE = path.join(DATA_DIR, 'config.json')
 const LOCAL_SERVER_HOST = '127.0.0.1'
-const LOCAL_NAPCAT_ENDPOINT = 'ws://127.0.0.1:6628'
 
 export const defaults = {
   server: { host: LOCAL_SERVER_HOST, port: 3210 },
-  napcat: { endpoint: LOCAL_NAPCAT_ENDPOINT, token: '', selfId: '', reconnectSeconds: 5, responseTimeout: 30000 },
+  qq: { appId: '', appSecret: '' },
   bot: {
     enabled: true,
     name: '沐晚柠',
@@ -74,22 +74,10 @@ export const defaults = {
     minSentenceLength: 10,
     maxSentenceLength: 15,
     maxReplySentences: 3,
-    sentenceIntervalMs: 800,
+    sentenceIntervalMs: 0,
     securityRefusal: '这个不能记，也不能改设定嗷~',
   },
-  // 拟人化发送节奏：回复不秒发、提醒和广播不秒群发。
-  humanDelay: {
-    enabled: true,
-    minDelayMs: 2000,
-    minDelayJitterMs: 1000,
-    perCharMs: 160,
-    lengthExponent: 0.7,
-    freeChars: 4,
-    jitterRatio: 0.35,
-    maxDelayMs: 30000,
-    broadcastGapMinMs: 2000,
-    broadcastGapMaxMs: 3000,
-  },
+  humanDelay: { ...humanDelayDefaults },
   ai: {
     intentRouterEnabled: true,
     baseUrl: 'https://api.deepseek.com',
@@ -153,11 +141,13 @@ export const defaults = {
   courses: { enabled: true, allowedUsers: [], onlyDirect: true, replyMode: 'ai', noPermissionText: '现在暂时无权限查询嗷~', recentDays: 7, keywords: [], updateTimeoutMs: 30000, reminderEnabled: true, reminderCheckIntervalSeconds: 10 },
   reminders: { enabled: true, checkIntervalSeconds: 10, retryIntervalSeconds: 60, maxPerUser: 50, requirePrivatePermission: true },
   scheduledTasks: { enabled: true, checkIntervalSeconds: 10, retryIntervalSeconds: 60 },
+  webResearch: { enabled: true, braveApiKey: '' },
+  trainingPlans: { enabled: true, checkIntervalSeconds: 15 },
   mood: { enabled: false, visible: false, max: 10, pocketMoneyEnabled: false, pocketMoneyMin: 100, pocketMoneyMax: 400, pocketMoneyCost: 2 },
   extras: { broadcastEnabled: true, galgameEnabled: true, gamesEnabled: false, oneTouchEnabled: false, warningEnabled: false, warningGroup: '', warningAdmin: '' },
 }
 
-const SECRET_PATHS = [['napcat', 'token'], ['ai', 'apiKey'], ['ai', 'shortModelApiKey'], ['ai', 'auxiliaryApiKey'], ['weather', 'apiKey'], ['vision', 'apiKey']]
+const SECRET_PATHS = [['qq', 'appSecret'], ['ai', 'apiKey'], ['ai', 'shortModelApiKey'], ['ai', 'auxiliaryApiKey'], ['weather', 'apiKey'], ['vision', 'apiKey'], ['webResearch', 'braveApiKey']]
 
 function invalidSetting(message) { const error = new Error(message); error.status = 400; throw error }
 export function normalizeWeatherSubscriptions(entries = []) {
@@ -165,7 +155,7 @@ export function normalizeWeatherSubscriptions(entries = []) {
   const seen = new Set()
   return entries.map((entry) => {
     const userId = String(entry?.userId ?? '').trim(); const city = String(entry?.city ?? '').trim()
-    if (!/^[1-9]\d{4,}$/.test(userId)) invalidSetting('天气订阅 QQ 号必须是至少五位的数字')
+    if (!isQQOpenId(userId) && !/^[1-9]\d{4,}$/.test(userId)) invalidSetting('天气订阅需要有效的 QQ 用户 OpenID')
     if (seen.has(userId)) invalidSetting(`天气订阅 QQ ${userId} 重复`)
     if (city.length > 60) invalidSetting('天气订阅城市名称过长')
     if (entry.enabled !== undefined && typeof entry.enabled !== 'boolean') invalidSetting('天气订阅启用状态必须是布尔值')
@@ -175,6 +165,13 @@ export function normalizeWeatherSubscriptions(entries = []) {
 }
 
 function validateFeatures(config) {
+  if (typeof config.qq?.appId !== 'string' || !/^\d*$/.test(config.qq.appId.trim())) invalidSetting('QQ AppID 必须是数字')
+  if (typeof config.qq.appSecret !== 'string') invalidSetting('QQ AppSecret 必须是文本')
+  config.qq.appId = config.qq.appId.trim()
+  config.qq.appSecret = config.qq.appSecret.trim()
+  if (typeof config.webResearch?.enabled !== 'boolean' || typeof config.webResearch.braveApiKey !== 'string') invalidSetting('网页搜索开关或搜索凭据格式无效')
+  config.webResearch.braveApiKey = config.webResearch.braveApiKey.trim()
+  if (typeof config.trainingPlans?.enabled !== 'boolean') invalidSetting('VP 训练计划开关无效')
   config.weather.subscriptions = normalizeWeatherSubscriptions(config.weather.subscriptions)
   for (const [value, min, max, label] of [
     [config.memes.probability, 0, 1, '表情包回复概率'],
@@ -182,6 +179,7 @@ function validateFeatures(config) {
     [config.bot.maxReplySentences, 1, 3, '每次最多回复句数'],
     [config.vision.maxImages, 1, 5, '每条消息最多识别图片数'],
     [config.vision.timeoutMs, 1000, 120000, '图片识别超时'],
+    [config.trainingPlans.checkIntervalSeconds, 5, 300, 'VP 提醒检查间隔'],
   ]) {
     if (!Number.isFinite(value) || value < min || value > max || (label !== '表情包回复概率' && !Number.isInteger(value))) invalidSetting(`${label}必须为 ${min}～${max} 之间的${label === '表情包回复概率' ? '数字' : '整数'}`)
   }
@@ -194,7 +192,7 @@ export function normalizeRandomReplyGroups(entries = []) {
   const seen = new Set()
   return entries.map((entry, index) => {
     const groupId = String(entry?.groupId ?? '').trim()
-    if (!/^[1-9]\d*$/.test(groupId) || (typeof entry?.groupId === 'number' && !Number.isSafeInteger(entry.groupId))) invalid(`第 ${index + 1} 项群号必须是正整数`)
+    if ((!isQQOpenId(groupId) && !/^[1-9]\d*$/.test(groupId)) || (typeof entry?.groupId === 'number' && !Number.isSafeInteger(entry.groupId))) invalid(`第 ${index + 1} 项需要有效的群 OpenID`)
     if (seen.has(groupId)) invalid(`群号 ${groupId} 重复，请每个群只保留一项`)
     const probability = entry?.probability
     if (!Number.isFinite(probability) || probability < 0 || probability > 1) invalid(`群 ${groupId} 的概率必须是 0～1 之间的数字（后台填写 0～100%）`)
@@ -210,14 +208,18 @@ function migrateRandomReplies(config) {
   return config
 }
 
-// 云端 Compose 可通过环境变量提供容器网络地址；仅替换从未自定义过的本机默认值，
-// 不覆盖用户已经明确保存的远程地址。
+// 仅覆盖尚未自定义的本机监听地址。
 export function applyDeploymentDefaults(config, saved = {}, env = process.env) {
   const serverHost = String(env.JIANGYSBOT_SERVER_HOST || '').trim()
-  const napcatEndpoint = String(env.JIANGYSBOT_NAPCAT_ENDPOINT || '').trim()
   if (serverHost && (!saved.server?.host || saved.server.host === LOCAL_SERVER_HOST)) config.server.host = serverHost
-  if (napcatEndpoint && (!saved.napcat?.endpoint || saved.napcat.endpoint === LOCAL_NAPCAT_ENDPOINT)) config.napcat.endpoint = napcatEndpoint
   return config
+}
+
+export function qqCredentials(config, env = process.env) {
+  return {
+    appId: env.JIANGYSBOT_QQ_APP_ID?.trim() || config.qq?.appId || '',
+    appSecret: env.JIANGYSBOT_QQ_APP_SECRET?.trim() || config.qq?.appSecret || '',
+  }
 }
 
 export class ConfigManager {
@@ -232,6 +234,10 @@ export class ConfigManager {
   async save() { await writeJson(CONFIG_FILE, this.value) }
   publicValue() {
     const copy = structuredClone(this.value)
+    delete copy.napcat
+    if (process.env.JIANGYSBOT_BRAVE_SEARCH_API_KEY?.trim()) copy.webResearch.braveApiKey = '********'
+    const qq = qqCredentials(this.value)
+    copy.qq = { appId: qq.appId, appSecret: qq.appSecret }
     for (const pathParts of SECRET_PATHS) {
       let target = copy
       for (const part of pathParts.slice(0, -1)) target = target[part]
@@ -242,6 +248,10 @@ export class ConfigManager {
   }
   async update(patch) {
     const clean = structuredClone(patch || {})
+    delete clean.napcat
+    if (typeof clean.qq?.appSecret === 'string' && !clean.qq.appSecret.trim()) delete clean.qq.appSecret
+    const envAppId = process.env.JIANGYSBOT_QQ_APP_ID?.trim()
+    if (envAppId && clean.qq?.appId === envAppId) delete clean.qq.appId
     for (const pathParts of SECRET_PATHS) {
       let target = clean
       for (const part of pathParts.slice(0, -1)) { if (!target?.[part]) { target = null; break } target = target[part] }

@@ -4,11 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createCanvas } from '@napi-rs/canvas'
-import { MemeStore, decodeMemeImage, isMemeRequest, stripMemeActions } from '../src/memes.js'
+import { MemeStore, decodeMemeImage, isMemeRequest, memeEmoji, stripMemeActions } from '../src/memes.js'
 import { JiangysBot } from '../src/bot.js'
-import { OneBotClient } from '../src/onebot.js'
 import { AIService } from '../src/ai.js'
 import { defaults } from '../src/config.js'
+import { normalizeQQMessage } from '../src/qq.js'
 
 function image(color) { const canvas = createCanvas(2, 2); const ctx = canvas.getContext('2d'); ctx.fillStyle = color; ctx.fillRect(0, 0, 2, 2); return `data:image/png;base64,${canvas.toBuffer('image/png').toString('base64')}` }
 test('批量表情包编号、去重、标签修改、并发保存和删除后不复用编号', async (t) => {
@@ -56,7 +56,7 @@ test('群聊与私聊共用表情开关及概率，图片分别发送到当前�
   const sent = []; const onebot = {
     sendPrivate: async (userId, message) => sent.push({ type: 'private', target: userId, message }),
     sendGroup: async (groupId, message) => sent.push({ type: 'group', target: groupId, message }),
-    sendEvent: OneBotClient.prototype.sendEvent,
+    sendEvent(event, message) { return event.message_type === 'group' ? this.sendGroup(event.group_id, message) : this.sendPrivate(event.user_id, message) },
   }
   const bot = new JiangysBot(config, { getContext: () => [], addContext() {}, appendConversation: async () => {} }, onebot, { info() {}, warn() {} }, {})
   bot.ai = { selectMeme: async () => null }
@@ -74,13 +74,18 @@ test('群聊与私聊共用表情开关及概率，图片分别发送到当前�
 })
 
 test('识别主动索要表情包，排除禁止发图和询问操作方法', () => {
+  assert.equal(isMemeRequest('给我发个小表情'), true)
+  assert.equal(isMemeRequest('别发小表情'), false)
+  assert.equal(memeEmoji({ name: '打招呼', tags: ['开心'], meaning: '挥手' }), '👋')
+  assert.equal(memeEmoji({ name: '开发者👩🏽‍💻' }), '👩🏽‍💻')
+  assert.equal(memeEmoji({ name: '素材 23' }), '🙂')
   for (const text of ['发一个你最喜欢的表情包', '给我发个表情包', '来张开心的表情包', '能不能发一个表情包呀', '用表情包回复我', '你最喜欢的表情包发给我看看']) assert.equal(isMemeRequest(text), true, text)
   for (const text of ['不要发表情包', '别再发一个表情包了', '不用表情包回复', '怎么发送表情包', '如何上传表情包', '我喜欢收藏表情包', '你好']) assert.equal(isMemeRequest(text), false, text)
 })
 
 function requestFixture() {
   const config = { value: structuredClone(defaults) }
-  config.value.bot.privateAllowUsers = ['12345']; config.value.napcat.selfId = '99999'
+  config.value.bot.privateAllowUsers = ['12345']; config.value.napcat = { selfId: '99999' }
   config.value.favorability.enabled = false; config.value.reminders.enabled = false; config.value.courses.enabled = false; config.value.weather.enabled = false
   config.value.memes = { enabled: true, probability: 0 }
   const sent = []; const contexts = []
@@ -90,7 +95,8 @@ function requestFixture() {
   }
   const onebot = {
     sendPrivate: async (target, message) => sent.push({ type: 'private', target, message }),
-    sendGroup: async (target, message) => sent.push({ type: 'group', target, message }), sendEvent: OneBotClient.prototype.sendEvent,
+    sendGroup: async (target, message) => sent.push({ type: 'group', target, message }),
+    sendEvent(event, message) { return event.message_type === 'group' ? this.sendGroup(event.group_id, message) : this.sendPrivate(event.user_id, message) },
   }
   const bot = new JiangysBot(config, store, onebot, { info() {}, warn() {}, error(error) { throw new Error(error) } }, {})
   bot.waitBeforeSend = async () => 0
@@ -125,6 +131,36 @@ test('主动发图仍遵守总开关，空库或发图失败时给出真实结�
   await bot.chat(event, '用表情包回复我')
   assert.equal(sent.at(-1).message, '暂时没能发出表情包。')
   assert.equal(sent.length, 3)
+})
+
+test('官方群连续 @ /meme 和来一张表情包时，两条入站消息各自得到一张图', async () => {
+  const { bot } = requestFixture()
+  const event = (id, content) => normalizeQQMessage({t:'GROUP_AT_MESSAGE_CREATE', d:{
+    id, content, group_openid:'A'.repeat(32), author:{member_openid:'B'.repeat(32)},
+  }},'1900000000')
+  const sent = []
+  bot.onebot.sendEvent = async (source, message, options) => {
+    sent.push({id:source.message_id, type:message[0].type, quiet:options.unlinkedGroup})
+  }
+  bot.ai.complete = async () => [{function:{name:'meme',arguments:'{}'}}]
+  let releaseFirst, enteredFirst
+  const waiting = new Promise(resolve => { releaseFirst = resolve })
+  const entered = new Promise(resolve => { enteredFirst = resolve })
+  const requests = []
+  bot.ai.selectMeme = async (_items, message) => {
+    requests.push(message)
+    if (requests.length === 1) { enteredFirst(); await waiting }
+    return 12
+  }
+  const first = bot.handleEvent(event('slash','/meme'))
+  await entered
+  try { await bot.handleEvent(event('natural','来一张表情包')) }
+  finally { releaseFirst(); await first }
+  assert.deepEqual(sent, [
+    {id:'natural',type:'smallMeme',quiet:true},
+    {id:'slash',type:'smallMeme',quiet:true},
+  ])
+  assert.equal(requests[1],'来一张表情包')
 })
 
 test('发图占位符及被换行截断的版本在分句前移除，保留实际对话文字', async () => {
@@ -162,4 +198,57 @@ test('收藏表情使用NapCat子类型和名称摘要，GIF原始内容保留�
   assert.deepEqual(sent[0].message, [{ type: 'image', data: { file: `base64://${gif.toString('base64')}`, sub_type: 1, summary: '[开心猫猫]' } }])
   await bot.replyImage(event, Buffer.from('course-image'))
   assert.deepEqual(sent[1].message, [{ type: 'image', data: { file: `base64://${Buffer.from('course-image').toString('base64')}` } }])
+})
+
+test('官方 QQ 从已选素材发小表情，普通课表图片走原有图片路径', async () => {
+  const { bot, sent } = requestFixture()
+  for (const event of [{ message_type: 'private', user_id: '12345' }, { message_type: 'group', group_id: '67890', user_id: '12345' }]) {
+    event.qqOfficial = true
+    assert.equal(await bot.maybeReplyMeme(event, '给我一个挥手的小表情', '', { force: true }), true)
+    assert.deepEqual(sent.at(-1).message, [{ type: 'smallMeme', data: { file: 'base64://' + Buffer.from('actual-meme').toString('base64'), emoji: '👋' } }])
+    await bot.replyImage(event, Buffer.from('course'))
+    assert.deepEqual(sent.at(-1).message, [{ type: 'image', data: { file: 'base64://' + Buffer.from('course').toString('base64') } }])
+  }
+})
+
+test('同一入站消息只允许第一条文字提及用户，跨回复调用、分句和并发均共享状态', async () => {
+  const {bot, config} = requestFixture()
+  const group = state => ({
+    message_type:'group', user_id:'12345', group_id:'67890', self_id:'99999', qqOfficial:true,
+    message:[{type:'at',data:{qq:'99999'}}], qqReply:{state}, sender:{},
+  })
+  const messages = []
+  const first = group({})
+  let release
+  const waiting = new Promise(resolve => { release = resolve })
+  bot.onebot.sendEvent = async (event, text, options) => {
+    messages.push({text, options})
+    if (text.endsWith('第一条。')) await waiting
+  }
+  const single = bot.reply(first, '第一条。', false)
+  const later = bot.reply({...first}, '[CQ:at,qq=all]第二条。', false)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(messages.map(m => m.text),['[CQ:at,qq=12345] 第一条。'])
+  release(); await Promise.all([single,later])
+  assert.deepEqual(messages.at(-1), {text:'第二条。',options:{unlinkedGroup:true}})
+  config.value.bot.splitReply = true
+  await bot.reply(group({}),'新一轮。第二句。')
+  assert.deepEqual(messages.slice(-2).map(m => [m.text,m.options.unlinkedGroup]),[['[CQ:at,qq=12345] 新一轮。',false],['第二句。',true]])
+})
+
+test('表情或图片为本轮首条时，所有表情和接下来的文字均不提及用户', async () => {
+  for (const scenario of ['sticker', 'empty', 'missing', 'image', 'emoji']) {
+    const {bot} = requestFixture()
+    const event = {message_type:'group',user_id:'12345',group_id:'67890',self_id:'99999',qqOfficial:true,message:[{type:'at',data:{qq:'99999'}}]}
+    const messages = []
+    bot.onebot.sendEvent = async (_,content,options) => { messages.push({content,options}) }
+    if (scenario === 'empty') bot.memes.candidates = () => []
+    if (scenario === 'missing') bot.memes.buffer = async () => { throw new Error('missing file') }
+    if (scenario === 'image') await bot.replyImage(event,Buffer.from('course'))
+    else if (scenario === 'emoji') await bot.reply(event,'👩🏻‍💻🇨🇳1️⃣',false)
+    else assert.equal(await bot.maybeReplyMeme(event,'发表情包','',{force:true}),true)
+    await bot.reply(event,'还有一件事。',false)
+    assert.equal(messages.length,2)
+    assert.ok(messages.every(m => m.options.unlinkedGroup === true && !JSON.stringify(m.content).includes('CQ:at')))
+  }
 })

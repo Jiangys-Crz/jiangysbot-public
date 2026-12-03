@@ -10,9 +10,11 @@ services:
       - "127.0.0.1:3210:3210"
     volumes:
       - ./data:/app/data
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     environment:
       NODE_ENV: production
       TZ: Asia/Shanghai
+      JIANGYSBOT_SERVER_HOST: 0.0.0.0
+      JIANGYSBOT_QQ_APP_ID: ${JIANGYSBOT_QQ_APP_ID:-}
+      JIANGYSBOT_QQ_APP_SECRET: ${JIANGYSBOT_QQ_APP_SECRET:-}
+      JIANGYSBOT_BRAVE_SEARCH_API_KEY: ${JIANGYSBOT_BRAVE_SEARCH_API_KEY:-}
     init: true

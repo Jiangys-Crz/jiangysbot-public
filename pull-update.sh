@@ -11,7 +11,7 @@ services_stopped=false
 restart_on_failure() {
   local exit_code=$?
   if [ "$services_stopped" = true ]; then
-    echo "⚠️ 更新未完成，正在重新启动原有服务。"
+    echo "⚠️ 更新未完成，正在尝试启动服务。"
     "${COMPOSE[@]}" up -d || true
   fi
   exit "$exit_code"
@@ -70,9 +70,22 @@ sudo chown -R 1000:1000 data
 echo "===== 重新构建JiangysBot镜像 ====="
 "${COMPOSE[@]}" build jiangysbot
 
-echo "===== 启动 JiangysBot 与 NapCat ====="
+echo "===== 启动 JiangysBot ====="
 "${COMPOSE[@]}" up -d
 services_stopped=false
 trap - EXIT
+
+# 旧容器可能还在运行，例如先更新代码再运行本脚本。只停止同一项目的旧服务。
+project=$(sudo docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' jiangysbot)
+if [ -n "$project" ]; then
+  legacy_container=$(sudo docker ps --quiet \
+    --filter 'name=^/napcat$' \
+    --filter 'label=com.docker.compose.service=napcat' \
+    --filter "label=com.docker.compose.project=$project")
+  if [ -n "$legacy_container" ]; then
+    echo "===== 停止旧版 NapCat 服务 ====="
+    sudo docker stop "$legacy_container"
+  fi
+fi
 
 echo "✅ 更新完成，业务数据已备份并完整保留"

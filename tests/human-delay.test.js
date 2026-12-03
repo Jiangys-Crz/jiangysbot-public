@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { JiangysBot } from '../src/bot.js'
+import { defaults } from '../src/config.js'
 import { ReminderService } from '../src/reminders.js'
 import { ScheduleReminderService } from '../src/schedule-reminders.js'
 import { ScheduledTaskService } from '../src/scheduled-tasks.js'
@@ -44,7 +45,7 @@ test('延时上限受 maxDelayMs 约束，关闭时不延时', () => {
   assert.equal(humanDelayOptions({ value: { humanDelay: { enabled: true } } }).minDelayMs, 2000)
 })
 
-test('默认配置下延时在 2~3 秒以上且带随机抖动', () => {
+test('显式启用拟人模式时使用随机基础延时', () => {
   const values = Array.from({ length: 60 }, () => messageDelayMs('测试一条普通长度的回复内容', humanDelayOptions({ value: { humanDelay: { enabled: true } } })))
   for (const value of values) { assert.ok(value >= 2000, `延时 ${value} 不应小于 2 秒`); assert.ok(value <= 30000) }
   assert.ok(new Set(values).size > 1, '延时应该带随机抖动而不是固定值')
@@ -60,7 +61,7 @@ test('已经等待过的时间会被扣除，分句间隔有下限兜底', () =>
   const now = 100000
   assert.equal(segmentDelayMs('短消息', { base: now - 300, options, now }), 700)
   assert.equal(segmentDelayMs('短消息', { base: now - 9000, options, now, minimumMs: 800 }), 800)
-  assert.equal(segmentDelayMs('短消息', { base: now - 9000, options: { ...options, enabled: false }, now, minimumMs: 800 }), 800)
+  assert.equal(segmentDelayMs('短消息', { base: now - 9000, options: { ...options, enabled: false }, now, minimumMs: 800 }), 0)
 })
 
 test('批量发送节拍器保证相邻两次发送之间留有间隔', async () => {
@@ -117,7 +118,7 @@ test('同一时刻到点的多条提醒按间隔依次发送而不是秒群发',
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'jiangysbot-reminder-')); t.after(() => fs.rm(directory, { recursive: true, force: true }))
   const config = { value: { reminders: { enabled: true, checkIntervalSeconds: 10, retryIntervalSeconds: 60, maxPerUser: 50, requirePrivatePermission: false }, humanDelay: fast } }
   const sent = []; const onebot = { async sendPrivate(userId) { sent.push({ userId, at: Date.now() }) } }
-  const service = new ReminderService(config, onebot, logger)
+  const service = new ReminderService(config, onebot, logger, {compose:async () => '准备去上课吧。'})
   service.file = path.join(directory, 'reminders.json'); service.save = async () => {}
   service.tasks = ['10001', '10002', '10003'].map((userId, index) => ({ id: `task-${index}`, userId, content: '上课', dueAt: new Date(Date.now() - 1000).toISOString(), recurrence: null, attempts: 0, retryAt: null }))
   await service.tick()
@@ -166,14 +167,27 @@ test('广播命令面向多个群时按间隔逐个发送', async () => {
   assert.equal(replies.at(-1), '广播完成：3/3')
 })
 
-test('节拍器与延时都不阻塞已有的分句拼接结果', async () => {
-  const config = { value: { bot: { splitReply: true, maxSentenceLength: 8, sentenceIntervalMs: 10 }, napcat: { selfId: '1' }, memory: { selfMemory: false }, humanDelay: { ...fast, enabled: false } } }
+test('默认直接发送，旧配置中的分句间隔也不会让文字、图片和后续通知等待', async t => {
+  const config = { value: structuredClone(defaults) }
+  assert.equal(config.value.humanDelay.enabled, false)
+  assert.equal(config.value.bot.sentenceIntervalMs, 0)
+  config.value.bot.sentenceIntervalMs = 800
+  config.value.memory.selfMemory = false
+  t.mock.method(globalThis, 'setTimeout', () => assert.fail('直接回复不应创建延时定时器'))
   const store = { addContext() {}, increment: async () => {} }
-  const sent = []; const onebot = { self: { user_id: '1' }, sendEvent: async (_event, message) => sent.push({ message, at: Date.now() }) }
+  const sent = []; const onebot = { self: { user_id: '1' }, sendEvent: async (_event, message) => sent.push(message) }
   const bot = new JiangysBot(config, store, onebot, logger, {})
-  await bot.reply({ message_type: 'private', user_id: '1', sender: {} }, '聊'.repeat(24), true)
-  assert.equal(sent.map((item) => item.message).join(''), '聊'.repeat(24))
-  // 关闭拟人延时后仍保留原有的分句间隔，不会退化成同一时刻连发。
-  await sleep(0)
-  assertSpaced(sent.map((item) => item.at), 10, '分句间隔')
+  for (const messageType of ['private','group']) {
+    const event = { message_type: messageType, user_id: '2', group_id: '3', sender: {} }
+    sent.length = 0
+    const text = '聊'.repeat(30)
+    await bot.reply(event, text, true)
+    assert.ok(sent.length > 1)
+    assert.equal(sent.join(''), text)
+    await bot.replyImage(event,Buffer.from('image'))
+    assert.equal(sent.at(-1)[0].type, 'image')
+  }
+  const notices = []
+  for (const id of [1,2]) await bot.reminders.pacer.run(() => notices.push(id))
+  assert.deepEqual(notices,[1,2])
 })

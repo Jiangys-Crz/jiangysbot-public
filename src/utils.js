@@ -35,9 +35,11 @@ export function deepMerge(base, patch) {
   return result
 }
 
+export function isQQOpenId(value) { return typeof value === 'string' && /^[\da-f]{32}$/i.test(value) }
+
 export function extractQQ(value) {
-  const runs = String(value ?? '').match(/\d{5,}/g)
-  return runs?.at(-1) || String(value ?? '').trim()
+  const id = String(value ?? '').split(/[:：]/, 1)[0].trim()
+  return isQQOpenId(id) || /^\d+$/.test(id) ? id : ''
 }
 
 export function listToText(value) {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { CourseService, detectCourseQuery } from '../src/courses.js'
+import { CourseStore } from '../src/course-store.js'
 
 test('识别中英文课程命令', () => {
   assert.equal(detectCourseQuery('今天有什么课').api, 'TodayCourse')
@@ -17,11 +18,35 @@ test('识别中英文课程命令', () => {
 })
 
 test('识别口语化的课程问法', () => {
-  for (const text of ['明天什么课', '明天上什么课', '明天啥课', '明天有课吗', '明天有没有课', '明天没课吗', '明天几节课']) {
+  for (const text of ['明天什么课', '明天上什么课', '明天啥课', '明天有课吗', '明天有没有课', '明天没课吗', '明天几节课', '麻烦看看明天上哪门课', '明儿上啥课呀', '明天还有哪些课没上', '明天还剩什么课']) {
     assert.equal(detectCourseQuery(text).api, 'TomorrowCourse', text)
   }
   for (const text of ['今天什么课', '今天啥课', '今天有没有课']) assert.equal(detectCourseQuery(text).api, 'TodayCourse', text)
   assert.equal(detectCourseQuery('后天什么课').title, '后天课程')
+})
+
+test('口语化的考试查询使用对应日期和考试数据', () => {
+  for (const text of ['明天有考试吗', '明天有测验吗', '明天考什么', '明儿考几门？', '明天有考吗', '帮我查查明天考哪门']) {
+    assert.equal(detectCourseQuery(text).api, 'TomorrowExams', text)
+  }
+  assert.equal(detectCourseQuery('今儿考啥').api, 'TodayExams')
+  assert.equal(detectCourseQuery('后天有考试吗').title, '后天考试')
+})
+
+test('按北京时间查询次日课表和考试，缺少记录时明确回答查询日期和数据范围', async () => {
+  const config = { value: { courses: { allowedUsers: [] } } }
+  const logger = { info() {} }
+  const store = new CourseStore(config, logger)
+  store.data.courses = [{ course_name: '已有课程', date: '2026-12-02', start_time: '08:00' }]
+  store.data.exams = [{ course_name: '已有考试', exam_time: '2026-12-02 08:00~09:40' }]
+  const service = new CourseService(config, logger, store)
+  const now = new Date('2026-12-01T16:05:00.000Z') // 北京时间 12 月 2 日 00:05
+  const courses = await service.query(detectCourseQuery('明天上什么课'), now)
+  const exams = await service.query(detectCourseQuery('明天有考试吗'), now)
+  assert.deepEqual(courses.courses, [])
+  assert.deepEqual(exams.exams, [])
+  assert.match(service.format(courses), /明日课程 · 2026-12-03（周四）\n当前课表中暂未查到课程安排/)
+  assert.match(service.format(exams), /明日考试 · 2026-12-03（周四）\n当前课表中暂未查到考试安排/)
 })
 
 test('下周六/下下周周六按周几定位日期，下下周不误判成下周', () => {
@@ -32,6 +57,8 @@ test('下周六/下下周周六按周几定位日期，下下周不误判成下�
   const weekStart = new Date(Date.UTC(year, month - 1, day - mondayDaysAgo)).toISOString().slice(0, 10)
   const addDays = (date, days) => { const [y, m, d] = date.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10) }
   const nextSaturday = detectCourseQuery('下周六有什么课')
+  assert.equal(detectCourseQuery('2026-12-03考试').date, '2026-12-03')
+  assert.equal(detectCourseQuery('周天课程').date, addDays(weekStart, 6))
   assert.equal(nextSaturday.date, addDays(weekStart, 7 + 5))
   assert.equal(nextSaturday.title, '下周六课程')
   const nextNextSaturday = detectCourseQuery('下下周周六有什么课')
