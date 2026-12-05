@@ -123,7 +123,7 @@ export async function chooseConversationTools(ai, text, context) {
   const topics = ['remind','plan','other']
   const tools = names.map(name => {
     const properties = noArguments.has(name) ? {} : { args: { type: 'string' } }
-    if (name === 'plan' && context.pendingOnce) properties.continuation = {type:'boolean',description:'仅在明确回答 pendingOnce 的时间或日期、沿用原委托时为 true。换事项、举例或另问问题时不要承接。'}
+    if (name === 'plan' && (context.pendingPlan || context.pendingOnce)) properties.continuation = {type:'boolean',description:'本句直接回答 pendingPlan.question 或 pendingOnce.question 并沿用原委托时填 true，包括按顺序选择刚给出的选项。换事项、举例或另问问题时省略。'}
     if (name === 'vp_history' && context.pendingVP) properties.continuation = {type:'boolean',description:'本句直接回答 pendingVP 追问，补充指明之前说的场次时才填 true。独立的新反馈要重新判断。'}
     if (name === 'research') {
       properties.args.description = '以当前问题里的公开实体和所问事项构成检索词。追问时可带上次公开主题。'
@@ -177,7 +177,7 @@ export async function chooseConversationTools(ai, text, context) {
     }
     // Some providers echo the request as a plan argument. Only the original user message is used.
     if (name === 'plan') {
-      if (input.continuation != null && (!context.pendingOnce || typeof input.continuation !== 'boolean')) throw new Error('AI 工具参数无效')
+      if (input.continuation != null && (!(context.pendingPlan || context.pendingOnce) || typeof input.continuation !== 'boolean')) throw new Error('AI 工具参数无效')
       return {name,args:'',...(input.continuation === true && {continuation:true})}
     }
     if (name === 'preference') {
@@ -225,8 +225,11 @@ export async function composeToolReply(ai, text, results) {
 }
 
 export function describeSlots(plan) {
-  return (plan.slots || [{ time: plan.time, dayOffset: 0 }]).map(slot => {
+  const schedule = (plan.slots || [{ time: plan.time, dayOffset: 0 }]).map(slot => {
     const days = slot.weekdays?.length && slot.weekdays.length < 7 ? slot.weekdays.map(day => '周' + '一二三四五六日'[day - 1]).join('、') : '每天'
     return days + ' ' + slot.time + (slot.dayOffset === 1 ? '（次日安排）' : '（当日安排）')
   }).join('、')
+  if (!plan.pausedVpWeekdays?.length) return schedule
+  const days = plan.pausedVpWeekdays.map(day => '周' + '一二三四五六日'[day - 1]).join('、')
+  return schedule + '（已暂停' + days + '的 VP 提醒）'
 }

@@ -111,6 +111,101 @@ test('暂停和恢复通过统一任务目录管理，群聊没有个人任务�
   assert.equal(inputs.at(-1).tasks,undefined)
 })
 
+const vpSlots=[{time:'09:00',dayOffset:0},{time:'21:00',dayOffset:1}]
+function vpFixture(bot,event,messages) {
+  return {
+    add:(target,planText='我的竞赛训练')=>bot.personalTasks.addPlan(user,{mode:'training',target,planText,slots:vpSlots}),
+    change:async(text,operation,more={})=>{
+      await bot.taskDialog.handle(event,{operation,...more},text,bot.taskDialog.context(event))
+      return messages.at(-1)
+    },
+    find:plan=>bot.personalTasks.list(user,at).find(r=>r.id.endsWith(plan.taskId)),
+  }
+}
+
+test('混合训练按目标日暂停和恢复 VP，保留刷题、跨日通知时段及原任务编号',async t=>{
+  const {bot,event,messages}=await fixture(t)
+  const vp=vpFixture(bot,event,messages)
+  const plan=await vp.add('每周一 和周三参加 VP，其余日算法刷题。每天上午 9:00 和前一晚 21:00 提醒。')
+  const before=bot.personalTasks.list(user,at)
+  const reply=await vp.change('先暂停我的 ＶＰ 训练提醒','pause',{reference:'训练'})
+  assert.match(reply,/周一、周三的 VP 训练提醒已暂停/)
+  assert.match(reply,/刷题/)
+  assert.deepEqual(vp.find(plan).pausedVpWeekdays,[1,3])
+  assert.equal(vp.find(plan).paused,false)
+  assert.deepEqual(vp.find(plan).slots,vpSlots)
+  const list=await vp.change('查看定时任务','list')
+  assert.equal(list.match(/已暂停周一、周三的 VP 提醒/g)?.length,1)
+  assert.match(await vp.change('先恢复周一的 VP 训练','resume',{reference:'周一的 VP 训练'}),/周一的 VP 训练提醒已恢复/)
+  assert.deepEqual(vp.find(plan).pausedVpWeekdays,[3])
+  assert.match(await vp.change('恢复 VP 训练计划','resume',{reference:'VP 训练计划'}),/周三的 VP 训练提醒已恢复/)
+  assert.deepEqual(vp.find(plan).pausedVpWeekdays,[])
+  const after=bot.personalTasks.list(user,at)
+  assert.deepEqual(after.map(r=>r.id).sort(),before.map(r=>r.id).sort())
+  assert.deepEqual(after.filter(r=>r.id!==vp.find(plan).id),before.filter(r=>r.id!==vp.find(plan).id))
+})
+
+test('VP 专项训练直接整项暂停并恢复；其他训练及名字带 VPN 的提醒不受影响',async t=>{
+  const {bot,event,messages,add}=await fixture(t)
+  const vp=vpFixture(bot,event,messages)
+  const vpn=await add('VPN 到期续费')
+  const plan=await vp.add('每周三参加 ICPC 虚拟赛')
+  assert.match(await vp.change('暂停VP训练','pause',{reference:'VP'}),/已暂停/)
+  assert.equal(vp.find(plan).paused,true)
+  assert.deepEqual(vp.find(plan).pausedVpWeekdays,[])
+  assert.match(await vp.change('恢复 VP 训练','resume',{reference:'VP 训练'}),/已恢复/)
+  assert.equal(vp.find(plan).paused,false)
+  assert.ok(!bot.reminders.list(user).find(r=>r.id===vpn.id).paused)
+  assert.ok(!bot.personalTasks.list(user,at).find(r=>r.title==='区域赛训练').paused)
+})
+
+test('混合目标没有可靠的 VP 活动日时须确认整份范围，通知星期和模型摘要都不能替代原目标',async t=>{
+  const {bot,event,messages}=await fixture(t)
+  const vp=vpFixture(bot,event,messages)
+  const plan=await vp.add('每周一通知我训练计划，VP 和算法刷题按照进度灵活安排。','周一、三下午 VP，其余日刷题')
+  const prompt=await vp.change('暂停 VP 训练计划','pause',{reference:'VP 训练计划'})
+  assert.match(prompt,/整份计划吗/)
+  assert.equal(vp.find(plan).paused,false)
+  assert.deepEqual(vp.find(plan).pausedVpWeekdays,[])
+  await vp.change('不是整份，只停 VP','pause',{continuation:true})
+  assert.equal(vp.find(plan).paused,false)
+  await vp.change('确定，暂停整份训练计划','pause',{continuation:true,reference:'整份训练计划'})
+  assert.equal(vp.find(plan).paused,true)
+  assert.match(await vp.change('恢复 VP 训练','resume',{reference:'VP'}),/整份训练计划/)
+  await vp.change('是的','resume',{continuation:true})
+  assert.equal(vp.find(plan).paused,false)
+  assert.deepEqual(vp.find(plan).pausedVpWeekdays,[])
+})
+
+test('有多个 VP 计划时只展示 VP 候选，按展示序号选择后才暂停',async t=>{
+  const {bot,event,messages}=await fixture(t)
+  const vp=vpFixture(bot,event,messages)
+  const first=await vp.add('周六打一场 VP','蓝队训练')
+  const second=await vp.add('周日打一场 VP','红队训练')
+  const prompt=await vp.change('暂停VP训练计划','pause',{reference:'训练计划'})
+  assert.match(prompt,/蓝队训练/);assert.match(prompt,/红队训练/)
+  assert.doesNotMatch(prompt,/带借书证|区域赛训练/)
+  const selected=prompt.match(/2\. (红队训练|蓝队训练)/)[1]==='红队训练' ? second : first
+  await vp.change('第二项','pause',{continuation:true,reference:'第二项'})
+  assert.equal(vp.find(selected).paused,true)
+  assert.equal(vp.find(selected===first?second:first).paused,false)
+})
+
+test('非刷题活动也受范围保护，同一天还有其他活动时需确认整份',async t=>{
+  const {bot,event,messages}=await fixture(t)
+  const vp=vpFixture(bot,event,messages)
+  const plan=await vp.add('周一三 VP，周二英语听力')
+  const reply=await vp.change('暂停VP训练','pause',{reference:'VP训练'})
+  assert.match(reply,/周一、周三的 VP 训练提醒已暂停/)
+  assert.doesNotMatch(reply,/刷题/)
+  assert.equal(vp.find(plan).paused,false)
+  const row=vp.find(plan)
+  await bot.personalTasks.update(user,row,{content:'周一 VP，周一复习高数，其余日刷题',pausedVpWeekdays:[]},at,event)
+  assert.match(await vp.change('暂停VP训练','pause',{reference:'VP训练'}),/整份计划吗/)
+  assert.equal(vp.find(plan).paused,false)
+  assert.deepEqual(vp.find(plan).pausedVpWeekdays,[])
+})
+
 test('取消周三训练只移除周三时段，周一的同一项训练继续',async t=>{
   const {bot,plans,ask}=await fixture(t)
   await ask('取消周三训练',tool('cancel',{reference:'周三训练',slot:'周三'}))

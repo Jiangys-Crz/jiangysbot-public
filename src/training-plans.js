@@ -57,6 +57,11 @@ function planKey(userId, mode, taskId) {
 }
 function slotKey(slot) { return `${slot.time}/${slot.dayOffset}` }
 
+function slotHandled(delivery, date, stamp) {
+  if (delivery?.date !== date) return false
+  return delivery.slots.includes(stamp) || delivery.slots.includes('*') || Boolean(delivery.skippedSlots?.includes(stamp))
+}
+
 function offsetDate(date, days) {
   return new Date(Date.parse(date + 'T00:00:00Z') + days * DAY_MS).toISOString().slice(0, 10)
 }
@@ -86,8 +91,26 @@ function planResult(output) {
   return { text, urls, ...(brief && {brief,briefVersion:2}) }
 }
 
+const weekday = date => new Date(date + 'T00:00:00Z').getUTCDay() || 7
 function matchesWeekday(slot, date) {
-  return !slot.weekdays || slot.weekdays.includes(new Date(date + 'T00:00:00Z').getUTCDay() || 7)
+  return !slot.weekdays || slot.weekdays.includes(weekday(date))
+}
+
+function vpPauseDays(value) {
+  if (!Array.isArray(value) || value.some(day => !Number.isInteger(day) || day < 1 || day > 7)) throw invalid('VP 活动日需为周一至周日。')
+  return [...new Set(value)].sort((a,b) => a-b)
+}
+
+function slotPaused(plan, slot, date) {
+  if (plan.paused) return true
+  if (!plan.pausedVpWeekdays?.length) return false
+  return plan.pausedVpWeekdays.includes(weekday(offsetDate(date,slot.dayOffset)))
+}
+
+// Edits limited to VP notification days retain the slots array so other
+// deliveries and retries that already started can finish on their own schedule.
+function currentSlot(current, original, slot, date) {
+  return current?.slots === original.slots && !slotPaused(current,slot,date)
 }
 
 function firstDeliveryDate(slots, now) {
@@ -267,7 +290,8 @@ export class TrainingPlanService {
       if (!isQQOpenId(plan?.userId)) continue
       try {
         const settings = trainingPlanInput(plan)
-        this.plans.set(planKey(plan.userId, settings.mode, plan.taskId), { ...plan, ...settings })
+        this.plans.set(planKey(plan.userId, settings.mode, plan.taskId), { ...plan, ...settings,
+          ...(settings.mode === 'training' && {pausedVpWeekdays:vpPauseDays(plan.pausedVpWeekdays ?? [])}) })
       } catch { this.logger.warn(TOPIC, '已跳过无法读取的计划') }
     }
     for (const [key, delivery] of Object.entries(saved?.deliveries || {})) {
@@ -293,7 +317,7 @@ export class TrainingPlanService {
     for (const entry of Array.isArray(saved?.retries) ? saved.retries : []) {
       const plan = this.plans.get(entry?.key)
       const slot = plan?.slots.find(s => slotKey(s) === entry.stamp)
-      if (!slot || !validDate(entry.date) || !Number.isFinite(entry.at)) continue
+      if (!slot || !validDate(entry.date) || !Number.isFinite(entry.at) || slotPaused(plan,slot,entry.date)) continue
       this.retries.set(`${entry.key}/${entry.date}/${entry.stamp}`, {...entry, plan, slot})
     }
     this.prune(this.dated)
@@ -345,8 +369,8 @@ export class TrainingPlanService {
     const first = plan.startDate > firstDate ? plan.startDate : firstDate
     for (let date = first; date <= lastDate; date = offsetDate(date, 1)) {
       for (const slot of plan.slots) {
-        if (!matchesWeekday(slot,date) || (created?.date === date && slot.time < created.time)) continue
-        if (last?.date === date && (last.slots.includes(slotKey(slot)) || last.slots.includes('*'))) continue
+        if (!matchesWeekday(slot,date) || slotPaused(plan,slot,date) || (created?.date === date && slot.time < created.time)) continue
+        if (slotHandled(last,date,slotKey(slot))) continue
         yield new Date(date + 'T' + slot.time + ':00+08:00').toISOString()
       }
     }
@@ -365,12 +389,17 @@ export class TrainingPlanService {
       const result = change(plans, deliveries, dated)
       if (!result) return null
       this.prune(dated)
-      const retries = [...this.retries.values()].filter(r => plans.get(r.key) === r.plan && Number.isFinite(r.at))
+      const retries = [...this.retries.values()].filter(r => currentSlot(plans.get(r.key),r.plan,r.slot,r.date) && Number.isFinite(r.at))
         .map(({key,stamp,date,at}) => ({key,stamp,date,at}))
       await writeJson(this.file, { plans: [...plans.values()], deliveries: Object.fromEntries(deliveries), dated: Object.fromEntries(dated), retries })
       this.plans = plans
       this.deliveries = deliveries
       this.dated = dated
+      for (const [id, retry] of this.retries) {
+        const current = plans.get(retry.key)
+        if (!currentSlot(current,retry.plan,retry.slot,retry.date)) this.retries.delete(id)
+        else retry.plan = current
+      }
       return result
     })
     this.pendingSave = pending
@@ -498,15 +527,15 @@ export class TrainingPlanService {
     const settings = trainingPlanInput(input)
     const now = new Date(this.clock())
     if (taskId) return this.edit(userId, settings.mode, taskId, settings)
-    const plan = { userId, ...settings, createdAt: now.toISOString(), startDate: firstDeliveryDate(settings.slots, shanghaiTime(now)) }
+    const plan = { userId, ...settings, ...(settings.mode === 'training' && {pausedVpWeekdays:[]}),
+      createdAt: now.toISOString(), startDate: firstDeliveryDate(settings.slots, shanghaiTime(now)) }
     const saved = await this.commit((plans, deliveries, dated) => {
       let key = planKey(userId, settings.mode)
       if (append && plans.has(key)) {
         plan.taskId = randomUUID()
         key = planKey(userId, settings.mode, plan.taskId)
       }
-      const existing = plans.get(key)
-      if (existing && JSON.stringify(trainingPlanInput(existing)) === JSON.stringify(settings)) return existing
+      if (plans.has(key)) return this.applyEdit(plans, deliveries, dated, key, settings)
       this.clearFuture(dated, key)
       plans.set(key, plan)
       const last = deliveries.get(key)
@@ -516,36 +545,48 @@ export class TrainingPlanService {
     return structuredClone(saved)
   }
 
-  async edit(userId, mode = 'training', taskId, input, {matches, moved = [], paused} = {}) {
+  async edit(userId, mode = 'training', taskId, input, {matches, moved = [], paused, pausedVpWeekdays} = {}) {
     const key = planKey(userId, mode, taskId)
     const settings = trainingPlanInput({...input, mode})
-    return this.commit((plans, deliveries, dated) => {
-      const previous = plans.get(key)
-      if (!previous || (matches && !matches(previous))) throw Object.assign(new Error('这项定时任务已发生变化，请重新查看。'),{status:409})
-      const nextPaused = paused ?? Boolean(previous.paused)
-      if (nextPaused === Boolean(previous.paused) && JSON.stringify(trainingPlanInput(previous)) === JSON.stringify(settings)) return structuredClone(previous)
-      const clock = shanghaiTime(new Date(this.clock()))
-      const plan = {...previous,...settings,updatedAt:new Date(this.clock()).toISOString()}
-      if (paused != null) plan.paused = paused
-      const last = deliveries.get(key)
-      const sameDay = last?.date === clock.date
-      const delivered = new Set(sameDay ? last.slots : [])
-      const oldSlots = new Set(previous.slots.filter(s=>matchesWeekday(s,clock.date)).map(slotKey))
-      for (const slot of settings.slots) {
-        if ((previous.paused || !oldSlots.has(slotKey(slot))) && slot.time < clock.time && matchesWeekday(slot,clock.date)) delivered.add(slotKey(slot))
-      }
-      for (const [oldSlot,newSlot] of moved) {
-        if (sameDay && last.slots.includes(slotKey(oldSlot)) && matchesWeekday(oldSlot,clock.date) && matchesWeekday(newSlot,clock.date)) delivered.add(slotKey(newSlot))
-      }
-      if (previous.target !== settings.target || previous.platform !== settings.platform || previous.difficulty !== settings.difficulty) {
-        this.clearFuture(dated,key)
-        if (last?.briefs) deliveries.set(key,{...last,briefs:{}})
-      }
-      if (delivered.size) deliveries.set(key,{...deliveries.get(key),date:clock.date,slots:[...delivered],urls:last?.urls || []})
-      if (previous.startDate > clock.date) plan.startDate = firstDeliveryDate(settings.slots,clock)
-      plans.set(key,plan)
-      return structuredClone(plan)
-    })
+    if (pausedVpWeekdays !== undefined && mode !== 'training') throw invalid('只有周期训练计划可以按 VP 活动日暂停提醒。')
+    const newVpDays = pausedVpWeekdays === undefined ? undefined : vpPauseDays(pausedVpWeekdays)
+    const saved = await this.commit((plans, deliveries, dated) =>
+      this.applyEdit(plans, deliveries, dated, key, settings, {matches, moved, paused, newVpDays}))
+    return structuredClone(saved)
+  }
+
+  applyEdit(plans, deliveries, dated, key, settings, {matches, moved = [], paused, newVpDays} = {}) {
+    const previous = plans.get(key)
+    if (!previous || (matches && !matches(previous))) throw Object.assign(new Error('这项定时任务已发生变化，请重新查看。'),{status:409})
+    const nextPaused = paused ?? Boolean(previous.paused)
+    const sameSchedule = nextPaused === Boolean(previous.paused) && JSON.stringify(trainingPlanInput(previous)) === JSON.stringify(settings)
+    if (sameSchedule && (newVpDays === undefined || JSON.stringify(newVpDays) === JSON.stringify(previous.pausedVpWeekdays || []))) return previous
+    const clock = shanghaiTime(new Date(this.clock()))
+    const plan = {...previous,...settings,updatedAt:new Date(this.clock()).toISOString()}
+    if (sameSchedule) plan.slots = previous.slots
+    if (paused != null) plan.paused = paused
+    if (newVpDays !== undefined) plan.pausedVpWeekdays = newVpDays
+    const last = deliveries.get(key)
+    const sameDay = last?.date === clock.date
+    const skipped = new Set(sameDay ? last.skippedSlots : [])
+    const oldSlots = new Set(previous.slots.filter(s=>matchesWeekday(s,clock.date)).map(slotKey))
+    for (const slot of settings.slots) {
+      if (slot.time >= clock.time || !matchesWeekday(slot,clock.date) || slotPaused(plan,slot,clock.date)) continue
+      const stamp = slotKey(slot)
+      if (slotHandled(last,clock.date,stamp)) continue
+      if (slotPaused(previous,slot,clock.date) || !oldSlots.has(stamp)) skipped.add(stamp)
+    }
+    for (const [oldSlot,newSlot] of moved) {
+      if (slotHandled(last,clock.date,slotKey(oldSlot)) && matchesWeekday(oldSlot,clock.date) && matchesWeekday(newSlot,clock.date)) skipped.add(slotKey(newSlot))
+    }
+    if (previous.target !== settings.target || previous.platform !== settings.platform || previous.difficulty !== settings.difficulty) {
+      this.clearFuture(dated,key)
+      if (last?.briefs) deliveries.set(key,{...last,briefs:{}})
+    }
+    if (skipped.size) deliveries.set(key,{...deliveries.get(key),date:clock.date,slots:sameDay ? last.slots : [],skippedSlots:[...skipped],urls:last?.urls || []})
+    if (!sameSchedule && previous.startDate > clock.date) plan.startDate = firstDeliveryDate(settings.slots,clock)
+    plans.set(key,plan)
+    return plan
   }
 
   async stop(userId, mode = 'training', taskId, {matches} = {}) {
@@ -557,7 +598,7 @@ export class TrainingPlanService {
       this.clearFuture(dated, key)
       plans.delete(key)
       const last = deliveries.get(key)
-      if (last?.date === shanghaiDate(new Date(this.clock()))) deliveries.set(key, { date: last.date, slots: last.slots, urls: [] })
+      if (last?.date === shanghaiDate(new Date(this.clock()))) deliveries.set(key, { date: last.date, slots: last.slots, skippedSlots:last.skippedSlots, urls: [] })
       else deliveries.delete(key)
       return structuredClone(plan)
     })
@@ -576,10 +617,10 @@ export class TrainingPlanService {
   }
 
   async dispatch(key, plan, slot, date, clock) {
-    if (plan.paused) return
+    if (!currentSlot(this.plans.get(key),plan,slot,date)) return
     const last = this.deliveries.get(key)
     const stamp = slotKey(slot)
-    if (last?.date === date && (last.slots.includes(stamp) || last.slots.includes('*'))) return
+    if (slotHandled(last,date,stamp)) return
     const retryKey = `${key}/${date}/${stamp}`
     const retry = this.retries.get(retryKey)
     if (retry?.plan === plan && retry.at > clock()) return
@@ -604,7 +645,7 @@ export class TrainingPlanService {
           text = current && await this.displayPlan(datedKey,current,targetDate)
         }
         if (!text) throw new Error('当日计划已失效')
-        if (this.plans.get(key) !== plan || plan.paused || !this.canSend(plan.userId)) return
+        if (!currentSlot(this.plans.get(key),plan,slot,date) || slotHandled(this.deliveries.get(key),date,stamp) || !this.canSend(plan.userId)) return
         if (shanghaiDate(new Date(clock())) !== deliveryDate) throw new Error('生成期间已跨日，重新核对送达日期。')
         await this.adapter.sendPrivate(plan.userId, fixed ? trainingMessageForDate(text,targetDate,deliveryDate) : text)
         sent = true
@@ -616,7 +657,8 @@ export class TrainingPlanService {
         if (current?.date > date) return true // Late retries preserve all newer delivered slots.
         const slots = current?.date === date ? current.slots : []
         const record = { date, slots: [...new Set([...slots, stamp])], urls: [] }
-        if (plans.get(key) === plan) {
+        if (current?.date === date && current.skippedSlots) record.skippedSlots = current.skippedSlots
+        if (plans.get(key)?.slots === plan.slots) {
           const urls = fixed ? this.dated.get(datedKey)?.urls || linkedUrls(text) : generated.urls
           record.urls = [...new Set([...(current?.urls || []), ...urls])].slice(-HISTORY_SIZE)
           if (fixed) {
@@ -633,8 +675,9 @@ export class TrainingPlanService {
       this.logger.info(TOPIC, `计划已发送 mode=${plan.mode} date=${date} time=${slot.time} target=${targetDate}`)
     } catch {
       const seconds = Math.max(60, Number(this.config.value.trainingPlans?.retryIntervalSeconds) || 300)
-      if (this.plans.get(key) !== plan || plan.paused) return
-      this.retries.set(retryKey, { key, plan, slot, stamp, date, at: sent ? Infinity : clock() + seconds * 1000 })
+      const current = this.plans.get(key)
+      if (!currentSlot(current,plan,slot,date)) return
+      this.retries.set(retryKey, { key, plan:current, slot, stamp, date, at: sent ? Infinity : clock() + seconds * 1000 })
       if (!sent) await this.commit(() => true)
       this.logger.warn(TOPIC, sent ? '消息已发送，保存送达状态失败' : '生成或发送计划失败，将重试该时段')
     }

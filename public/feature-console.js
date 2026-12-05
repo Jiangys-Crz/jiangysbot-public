@@ -200,6 +200,7 @@ export function installResearchConsole({ $, $$, api, escapeHtml, go, titles, qqD
       return `<article class="training-plan" data-mode="${escapeHtml(mode)}" data-user="${escapeHtml(plan.userId)}" data-task-id="${escapeHtml(plan.taskId || '')}">
         <div class="training-plan-head"><div><h4>${escapeHtml(planModes[mode] || mode)} · ${escapeHtml(qqDirectory.label('private',plan.userId))}${plan.paused ? '（已暂停）' : ''}</h4>
           ${slotsOf(plan).map(slot => `<p>${escapeHtml(slotLabel(slot))}</p>`).join('')}
+          ${plan.pausedVpWeekdays?.length ? `<p>已暂停${plan.pausedVpWeekdays.map(day => days[day - 1]).join('、')}的 VP 提醒</p>` : ''}
           ${recipients.has(plan.userId) ? '' : '<p>接收者需重新私聊机器人后才能编辑。</p>'}</div>
           <div class="table-actions">${recipients.has(plan.userId) ? '<button type="button" class="ghost" data-plan-action="edit">编辑</button>' : ''}<button type="button" class="ghost" data-plan-action="stop">取消计划</button></div>
         </div><span class="training-plan-target">${escapeHtml(plan.target)}</span>

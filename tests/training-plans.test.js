@@ -140,6 +140,7 @@ test('旧版计划升级后沿用已发记录，下次到点重新生成', async
     return { text: '今天新生成的内容', urls: [] }
   })
   await service.init()
+  assert.deepEqual(service.get(userId).pausedVpWeekdays,[])
   assert.equal(sent.length, 0)
   setTime(formatTime('02', '20:00'))
   await service.tick()
@@ -291,6 +292,97 @@ test('暂停的训练时段不唤醒 AI，生成期间暂停也不发送', async
   release()
   await run
   assert.deepEqual(sent,[])
+})
+
+test('按 VP 活动日同时跳过前晚和当天提醒，普通日照发，恢复只从后续时段开始', async t => {
+  const {make,setTime} = await fixture(t,formatTime('06','20:55')) // Sunday
+  const sent = [], generated = []
+  const adapter = {sendPrivate:async (_,text) => sent.push(text)}
+  const generate = async (_,context) => { generated.push(context.targetDate); return context.targetDate }
+  const original = make(adapter,generate)
+  const plan = await original.start(userId,{target,slots})
+  await original.edit(userId,'training',undefined,plan,{pausedVpWeekdays:[1,3]})
+  const service = make(adapter,generate)
+  await service.init({start:false})
+  assert.deepEqual(service.get(userId).pausedVpWeekdays,[1,3])
+  const at = async (day,time) => { setTime(formatTime(day,time)); await service.tick() }
+  await at('06','21:00')
+  await at('07','09:00')
+  assert.deepEqual(generated,[])
+  assert.equal(Date.parse(service.nextDue(service.get(userId))),formatTime('07','21:00'))
+  await at('07','21:00')
+  await at('08','09:00')
+  await at('08','21:00')
+  await at('09','09:00')
+  assert.deepEqual(sent,['2026-12-08','2026-12-08'])
+  assert.deepEqual(generated,['2026-12-08'])
+  await at('09','10:00')
+  await service.edit(userId,'training',undefined,service.get(userId),{pausedVpWeekdays:[]})
+  const restored = make(adapter,generate)
+  await restored.init()
+  assert.deepEqual(restored.get(userId).pausedVpWeekdays,[])
+  assert.equal(sent.length,2)
+  setTime(formatTime('13','09:00'))
+  await restored.tick()
+  setTime(formatTime('13','21:00'))
+  await restored.tick()
+  assert.deepEqual(sent.slice(2),['2026-12-13','2026-12-14'])
+})
+
+test('生成期间修改 VP 暂停日期只拦截对应活动日', async t => {
+  for (const [pausedDays,expected] of [[[1,3],[]], [[1],['2026-12-02']]]) {
+    const {make,setTime} = await fixture(t,formatTime('01','20:55'))
+    let started, release
+    const running = new Promise(resolve => { started = resolve })
+    const hold = new Promise(resolve => { release = resolve })
+    const sent = []
+    const service = make({sendPrivate:async (_,text) => sent.push(text)},async (_,ctx) => {
+      started(); await hold; return ctx.targetDate
+    })
+    const plan = await service.start(userId,{target,slots})
+    setTime(formatTime('01','21:00'))
+    const tick = service.tick()
+    await running
+    await service.edit(userId,'training',undefined,plan,{pausedVpWeekdays:pausedDays})
+    release()
+    await tick
+    assert.deepEqual(sent,expected)
+  }
+})
+
+test('后台保存主训练的新时刻沿用 VP 和整项暂停状态以及已生成的计划', async t => {
+  const {make,setTime} = await fixture(t)
+  const service = make({},async () => '已保存的原计划')
+  const plan = await service.start(userId,{target,slots})
+  const context = {targetDate:'2026-12-02'}
+  await service.resolvePlan(plan,context)
+  await service.edit(userId,'training',undefined,plan,{pausedVpWeekdays:[1,3]})
+  setTime(formatTime('01','15:00'))
+  const edited = await service.start(userId,{target,slots:[{time:'09:30'},slots[1]]})
+  assert.deepEqual(edited.pausedVpWeekdays,[1,3])
+  assert.equal(edited.createdAt,plan.createdAt)
+  assert.equal(Date.parse(service.nextDue(edited)),formatTime('02','21:00'))
+  await service.edit(userId,'training',undefined,edited,{paused:true})
+  const paused = await service.start(userId,{target,time:'08:00'})
+  assert.equal(paused.paused,true)
+  assert.deepEqual(paused.pausedVpWeekdays,[1,3])
+  assert.equal(service.nextDue(paused),null)
+  service.generate = () => assert.fail('仅修改时刻应保留原计划')
+  assert.equal(await service.resolvePlan(paused,context),'已保存的原计划')
+})
+
+test('暂停 VP 活动日后重启保留其他活动日的跨日重试', async t => {
+  const {make,setTime} = await fixture(t,formatTime('01','23:58'))
+  const service = make({},async () => { throw new Error('暂时离线') })
+  const plan = await service.start(userId,{target,slots:[{time:'23:59',dayOffset:1}]})
+  setTime(formatTime('01','23:59'))
+  await service.tick()
+  await service.edit(userId,'training',undefined,plan,{pausedVpWeekdays:[1]})
+  setTime(formatTime('02','00:01'))
+  const sent = []
+  const restarted = make({sendPrivate:async (_,text) => sent.push(text)},async (_,ctx) => ctx.targetDate)
+  await restarted.init()
+  assert.deepEqual(sent,['2026-12-02'])
 })
 
 test('子夜前唤醒失败可在重启后重试相同时段，回复引用正确的目标日', async t => {

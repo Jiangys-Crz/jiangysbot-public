@@ -20,6 +20,7 @@ function reminderRow(task) {
 }
 function planRow(plan, dueAt) {
   return {id:personalPlanId(plan),kind:'plan',mode:plan.mode,title:plan.planText || plan.target,content:plan.target,
+    ...(plan.mode === 'training' && {pausedVpWeekdays:[...(plan.pausedVpWeekdays || [])]}),
     dueAt,paused:Boolean(plan.paused),slots:structuredClone(plan.slots || [{time:plan.time,dayOffset:0}]),schedule:describeSlots(plan),version:version(plan)}
 }
 
@@ -38,7 +39,7 @@ function readDays(days) {
   return [...new Set(days)].sort((a,b)=>a-b)
 }
 function checkedPatch(patch) {
-  if (!patch || !['time','content','dueAt','weekdays','shiftMinutes','jobMode','paused','removeSlot','cadence'].some(k=>Object.hasOwn(patch,k))) throw invalid('想修改任务的哪部分？')
+  if (!patch || !['time','content','dueAt','weekdays','shiftMinutes','jobMode','paused','pausedVpWeekdays','removeSlot','cadence'].some(k=>Object.hasOwn(patch,k))) throw invalid('想修改任务的哪部分？')
   if (patch.cadence && !['once','daily','weekly'].includes(patch.cadence)) throw invalid('请说明单次、每天或每周哪些天执行。')
   if (patch.removeSlot && !patch.slotWeekday && !patch.slotTime) throw invalid('请指定要移除哪个时段。')
   if (patch.paused != null && typeof patch.paused !== 'boolean') throw invalid('请说明要暂停还是恢复任务。')
@@ -213,6 +214,7 @@ export class PersonalTaskService {
   async update(userId,row,changes,now=Date.now(),event) {
     const patch = checkedPatch(changes)
     const {task,plan,matches} = this.source(userId,row)
+    if (Object.hasOwn(patch,'pausedVpWeekdays') && plan?.mode !== 'training') throw invalid('只有周期训练计划可以按 VP 活动日暂停提醒。')
     if (task) {
       const parsed = updatedReminder(task,patch,now)
       const mode = patch.jobMode || task.job?.mode || 'reminder'
@@ -231,7 +233,7 @@ export class PersonalTaskService {
       moved = change.moved
     }
     if (patch.content) edit.target = edit.planText = patch.content.trim()
-    const saved = await this.trainingPlans.edit(userId,plan.mode,plan.taskId,edit,{matches,moved,paused:patch.paused})
+    const saved = await this.trainingPlans.edit(userId,plan.mode,plan.taskId,edit,{matches,moved,paused:patch.paused,pausedVpWeekdays:patch.pausedVpWeekdays})
     return planRow(saved,this.trainingPlans.nextDue(saved,now))
   }
 

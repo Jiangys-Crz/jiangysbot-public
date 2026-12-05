@@ -125,6 +125,45 @@ test('可移除周期任务中的周三，剩余星期继续执行，最后时�
   assert.equal(service.list(owner,now).length,2)
 })
 
+test('个人任务按 VP 活动日暂停后保留时段、正文和缓存，日期清单只显示仍会发送的提醒', async t => {
+  const {plans,training,service,reminders} = await fixture(t)
+  const input = {target:'周一和周三打 VP，其余日练习',planText:'区域赛训练计划',platform:'qoj',difficulty:'中等',
+    slots:[{time:'09:00'},{time:'21:00',dayOffset:1}]}
+  const plan = await service.addPlan(owner,input)
+  const context = {targetDate:'2026-12-07'}
+  await plans.resolvePlan(plan,context)
+  const [row] = service.list(owner,now)
+  assert.deepEqual(row.pausedVpWeekdays,[])
+  for (const invalid of [[0],[8],['1'],null,3]) {
+    await assert.rejects(service.update(owner,row,{pausedVpWeekdays:invalid},now),e => e.status === 400)
+  }
+  const muted = await service.update(owner,row,{pausedVpWeekdays:[3,1,3]},now)
+  assert.equal(muted.id,row.id)
+  assert.equal(muted.paused,false)
+  assert.equal(muted.dueAt,'2026-12-02T13:00:00.000Z') // Wednesday evening previews Thursday.
+  assert.deepEqual(muted.pausedVpWeekdays,[1,3])
+  assert.deepEqual(muted.slots,row.slots)
+  const restarted = training()
+  await restarted.init({start:false})
+  const manager = new PersonalTaskService(reminders,restarted)
+  const rows = manager.list(owner,now)
+  assert.deepEqual(rows,[muted])
+  const saved = restarted.get(owner)
+  for (const key of ['target','planText','platform','difficulty','slots','startDate','createdAt']) assert.deepEqual(saved[key],plan[key])
+  restarted.generate = () => assert.fail('仅修改提醒日期应保留已保存的内容')
+  assert.equal(await restarted.resolvePlan(saved,context),'当日计划 '+input.target)
+  const day = n => Date.parse('2026-12-0'+n+'T00:00:00+08:00')
+  const times = (a,b) => manager.inWindow(owner,rows,day(a),day(b))[0]?.displaySchedule || ''
+  assert.match(times(6,7),/09:00/)
+  assert.doesNotMatch(times(6,7),/21:00/)
+  assert.match(times(7,8),/21:00/)
+  assert.doesNotMatch(times(7,8),/09:00/)
+  const restored = await manager.update(owner,muted,{paused:false,pausedVpWeekdays:[]},now)
+  assert.equal(restored.dueAt,'2026-12-02T01:00:00.000Z')
+  assert.deepEqual(restored.pausedVpWeekdays,[])
+  assert.deepEqual(restored.slots,row.slots)
+})
+
 test('原有单次任务可改为每天、每周，改回一次也保留原任务及执行内容',async t=>{
   const {reminders,service}=await fixture(t)
   await reminders.add({user_id:owner},{content:'查天气',dueAt:new Date('2026-12-04T12:10:00+08:00')},

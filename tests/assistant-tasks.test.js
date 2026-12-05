@@ -36,6 +36,32 @@ function fixture(route, interpretation) {
   return { send, saved, messages, slashCommands, seen, config, bot }
 }
 
+test('已有 VP 时，“暂定”只确认暂停意愿，短答只作用于刚确认的任务', async () => {
+  const {bot, messages} = fixture([toolCall('conversation')])
+  const row = {id:'plan:training',kind:'plan',mode:'training',content:'周一、三 VP，其余日刷题',version:'1'}
+  bot.personalTaskRows = () => [row]
+  const calls = []
+  bot.taskDialog.handle = async (event,call) => calls.push([event.user_id,call.operation,call.reference])
+  const ask = text => bot.runConversationTools({message_type:'private',qqOfficial:true,user_id:userId},text)
+  await ask('暂定vp训练计划')
+  assert.match(messages.at(-1),/暂停.*VP/i)
+  assert.doesNotMatch(messages.at(-1),/几点|哪天|哪套/)
+  assert.deepEqual(calls, [])
+  await ask('是的')
+  assert.deepEqual(calls, [[userId,'pause','vp']])
+  await ask('暂定VP训练计划')
+  await ask('下午好')
+  await ask('对')
+  assert.equal(calls.length,1)
+  await ask('暂定VP训练计划')
+  row.version = '2'
+  await ask('确认')
+  assert.match(messages.at(-1),/变动/)
+  assert.equal(calls.length,1)
+  await ask('恢复 VP 提醒')
+  assert.deepEqual(calls.at(-1),[userId,'resume','VP'])
+})
+
 test('私聊直接查 VP 按自己的完成记录筛选，保留查询上下文，只发核实的入口', async () => {
   const {bot,messages} = fixture([])
   const prior = {title:'2024 ICPC 南京', url:'https://qoj.ac/contest/40', aliasUrls:['https://codeforces.com/gym/100040']}
@@ -143,6 +169,39 @@ test('工具回复采用模型整理，并且只带回工具核实的链接', as
   assert.equal(summarized, '可以尝试成都区域赛。\n' + source)
   const invented = await composeToolReply({complete:async()=>'假链接 https://fake.example/foo'}, '找一场 VP', original)
   assert.equal(invented, original[0])
+})
+
+test('规划追问把实际问句交给路由和解释器，承接短答，新计划独立处理', async () => {
+  const initial = '帮我规划一下课程报告'
+  const question = '你想先安排报告结构，还是写作时间？'
+  const route = [toolCall('plan')]
+  const interpretation = {action:'clarify',question}
+  const {bot,send,seen,messages} = fixture(route,interpretation)
+  const previews = []
+  bot.trainingPlans.resolvePlan = async plan => {previews.push(plan.target); return '先写报告大纲。'}
+
+  await send(initial)
+  assert.equal(messages.at(-1),question)
+  route[0] = toolCall('plan',{continuation:true})
+  Object.assign(interpretation,{action:'preview',mode:'general'})
+  await send('前者')
+  const [routing,planning] = seen.slice(-2)
+  assert.deepEqual(routing.pendingPlan,{request:initial,question})
+  assert.equal(planning.pending,initial)
+  assert.equal(planning.pendingQuestion,question)
+  assert.deepEqual(previews,[initial+'\n前者'])
+  assert.equal(bot.trainingQuestions.size,0)
+
+  route[0] = toolCall('plan')
+  interpretation.action = 'clarify'
+  await send(initial)
+  interpretation.action = 'preview'
+  const next = '另一个事情，帮我安排明天的跑步'
+  await send(next)
+  assert.equal(seen.at(-1).pendingQuestion,undefined)
+  assert.equal(seen.at(-1).pending,'')
+  assert.equal(previews.at(-1),next)
+  assert.equal(bot.trainingQuestions.size,0)
 })
 
 test('私聊保存 VP 偏好后可在用户资料中重新加载，并使未来训练快照失效', async () => {

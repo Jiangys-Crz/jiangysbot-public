@@ -15,7 +15,7 @@ function daysIn(text) {
   if (/周末/.test(text)) return [6,7]
   if (/每天|每日|天天/.test(text)) return [1,2,3,4,5,6,7]
   const day = ch => '一二三四五六日'.indexOf(ch.replace('天','日')) + 1
-  const matches = text.matchAll(/(?:周|星期|礼拜)([一二三四五六日天])(?:\s*([至到~-])\s*(?:周|星期|礼拜)?([一二三四五六日天]))?((?:[、和及，,]\s*(?:周|星期|礼拜)?[一二三四五六日天])*)/g)
+  const matches = text.matchAll(/(?:周|星期|礼拜)([一二三四五六日天])(?:\s*([至到~-])\s*(?:周|星期|礼拜)?([一二三四五六日天]))?((?:[、和及与，,]\s*(?:周|星期|礼拜)?[一二三四五六日天])*)/g)
   const out = new Set()
   for (const [,first,range,last,extra] of matches) {
     let current = day(first)
@@ -29,6 +29,47 @@ function daysIn(text) {
 const clockText = t => [t.hour,t.minute].map(n=>String(n).padStart(2,'0')).join(':')
 const compactQuote = text => text.normalize('NFKC').replace(/\s/gu,'')
 const normalizeRef = text => compactQuote(text).replace(/(带|拿|穿)上/g,'$1').toLowerCase()
+const vpWord = /\bvp\b|虚拟赛|模拟参赛/iu
+const vpSubject = /^(?:(?:我的|这|那|整)(?:个|份|项|条)?|每周)?(?:vp|虚拟赛|模拟参赛)(?:的)?(?:比赛|训练|安排|通知|定时|计划|任务|提醒)*$/iu
+const practice = /刷题|做题|练题|算法题|专项练习/u
+const otherDays = /其[余他它]|剩[下余]|非\s*(?:vp|虚拟赛)日/iu
+const assignedDay = /(?:周|星期|礼拜)[一二三四五六日天]|工作日|周末/u
+const delivery = /通知|提醒|推送|发送/u
+export const isVpTrainingPlan = row => row.kind==='plan' && row.mode==='training' && vpWord.test([row.content,row.title].join('\n').normalize('NFKC'))
+const weekdayNames = days => days.map(day=>'周'+'一二三四五六日'[day-1]).join('、')
+
+function activityClauses(text) {
+  return text.normalize('NFKC').replace(/(周|星期|礼拜)([一二三四五六日]{2,})/gu,(_,week,days)=>week+[...days].join('、'))
+    .replace(/([一二三四五六日天])[ \t]*[,、和及与][ \t]*(?=(?:周|星期|礼拜)?[一二三四五六日天])/gu,'$1、')
+    .split(/[,;。\n]|(?=其[余他它]|剩[下余])|(?<![一二三四五六日天])(?:、|和|及|与)(?=(?:每)?(?:周|星期|礼拜)[一二三四五六日天])/u)
+}
+function hasOtherTraining(text) {
+  return practice.test(text) || otherDays.test(text) || vpWord.test(text.normalize('NFKC')) && activityClauses(text).some(clause=>
+    !vpWord.test(clause) && assignedDay.test(clause) && !delivery.test(clause))
+}
+
+// These are activity days in the original goal. Alarm weekdays (including
+// previous-evening notifications) describe delivery and cannot identify them.
+function mixedVpDays(goal) {
+  if (/如果|若是|轮流|交替|隔周|单周|双周|不一定|视情况|可能|有空|临时|本周|下周/u.test(goal)) return []
+  const vp = new Set(), other = new Set()
+  let separateDays = false
+  for (const clause of activityClauses(goal)) {
+    const vpActivity=vpWord.test(clause)
+    if (otherDays.test(clause) && practice.test(clause)) {
+      if (/不|没|别|取消|暂停|跳过/u.test(clause)) return []
+      separateDays=true
+      continue
+    }
+    if (!vpActivity && !practice.test(clause) && (!assignedDay.test(clause) || delivery.test(clause))) continue
+    if (!assignedDay.test(clause) || delivery.test(clause) || /不|没|别|取消|暂停|跳过|除|每天|每日|或(?:者|是)?(?:周|星期|礼拜)?[一二三四五六日天]/u.test(clause) ||
+      (vpActivity && practice.test(clause))) return []
+    const days = daysIn(clause)
+    for (const day of days) (vpActivity ? vp : other).add(day)
+  }
+  if ((!separateDays && !other.size) || [...other].some(day=>vp.has(day)) || vp.size===7) return []
+  return [...vp].sort((a,b)=>a-b)
+}
 function hasQuote(words, value) {
   const quote = compactQuote(value)
   if (!quote) return false
@@ -44,11 +85,18 @@ function hasQuote(words, value) {
   })
 }
 const taskLabel = row => String(row.title || row.content).replace(/\s+/g,' ').trim()
-const formatRows = rows => rows.map((r,i)=>`${i+1}. ${taskLabel(r)}${r.paused ? '（已暂停）' : ''} · ${r.displaySchedule || r.schedule}`).join('\n')
+const formatRows = rows => rows.map((r,i)=>{
+  const status=r.paused ? '（已暂停）' : r.displaySchedule && r.pausedVpWeekdays?.length ? '（'+weekdayNames(r.pausedVpWeekdays)+'的 VP 提醒已暂停）' : ''
+  return `${i+1}. ${taskLabel(r)}${status} · ${r.displaySchedule || r.schedule}`
+}).join('\n')
 const describes = (row,ref) => {
   if (!ref) return false
   const needle = ref.replace(/(?:这|那)?(?:一)?(?:条|项|个)?(?:定时)?(?:任务|计划|提醒)$/, '').trim() || ref
   const hay = normalizeRef([row.content, row.title, labels[row.mode]].filter(Boolean).join(' '))
+  if (vpSubject.test(normalizeRef(ref))) {
+    if (isVpTrainingPlan(row)) return true
+    if (!vpWord.test([row.content,row.title].join('\n').normalize('NFKC'))) return false
+  }
   if (hay.includes(normalizeRef(needle))) return true
   const day = needle.match(/(?:星期|周|礼拜)[一二三四五六日天]/)?.[0]
   const subject = day && needle.replace(day,'').replace(/的/g,'').trim()
@@ -89,7 +137,8 @@ export class TaskDialog {
     const menu = this.valid(this.menus,user)
     const pending = this.valid(this.pending,user)
     const displayed = menu?.rows || rows
-    return {rows,menu,pending, taskCatalog:displayed.map((r,i)=>({index:i+1,type:labels[r.mode],title:taskLabel(r),schedule:r.schedule,paused:r.paused || undefined})),
+    return {rows,menu,pending, taskCatalog:displayed.map((r,i)=>({index:i+1,type:labels[r.mode],title:taskLabel(r),schedule:r.schedule,paused:r.paused || undefined,
+      pausedVpWeekdays:r.pausedVpWeekdays?.length ? r.pausedVpWeekdays : undefined})),
       lastTaskIndex:displayed.findIndex(r=>r.id === this.valid(this.last,user)?.id)+1 || undefined,
       pendingTask:pending ? {request:pending.request,question:pending.question,operation:pending.call.operation}:undefined}
   }
@@ -111,7 +160,7 @@ export class TaskDialog {
 
   async ask(event, data, reason, choices=false) {
     const user = String(event.user_id)
-    const question = await this.bot.reminderQuestionText(data.request, reason, !!data.askedDay)
+    const question = data.confirmWhole ? reason : await this.bot.reminderQuestionText(data.request, reason, !!data.askedDay)
     // Present the same numbered rows the next response is allowed to address.
     if (choices) this.menus.set(user,{rows:data.rows,expires:Date.now()+TTL})
     this.pending.set(user,{...data,question,expires:Date.now()+TTL})
@@ -197,12 +246,27 @@ export class TaskDialog {
       await this.bot.reply(event,'需要我对哪项定时任务做什么？',false)
       return
     }
-    const rows=pending?.rows || context.menu?.rows || context.rows
+    let rows=pending?.rows || context.menu?.rows || context.rows
     const previous=pending?.row
     const edit={...pending?.call,...call}
     const ref=call.reference || (previous ? '' : pending?.call.reference)
-    const scope = !pending && ref && !numeral.test(ref) ? context.rows : rows
-    const row=this.resolve(ref,scope,context.menu,previous,user,words)
+    const scope = !pending && !numeral.test(ref || '') ? context.rows : rows
+    const vpRequest = ['pause','resume'].includes(call.operation) && vpWord.test(words.normalize('NFKC'))
+    const normalizedRef = normalizeRef(ref || '')
+    const topicRef = normalizedRef.replace(/^(?:每)?(?:周|星期|礼拜)[一二三四五六日天](?:(?:[、及与和至到-])(?:周|星期|礼拜)?[一二三四五六日天])*(?:的)?/u,'')
+    const vpSelector = !ref || vpSubject.test(topicRef) || /^(?:训练|训练计划|计划|提醒|任务)$/u.test(normalizedRef)
+    const explicitWhole = /整(?:个|条|项|份)(?:(?:vp|虚拟赛)?训练)?(?:计划|任务|安排|周期)|所有时段|全部时段/iu.test(text.normalize('NFKC')) &&
+      !/不(?:是|用|要|想|必)|别|仅|只是|只[停恢]/u.test(text)
+    const confirmation = /^(?:是的?|对的?|确定|确认|可以|好[的啊]?|(?:就)?(?:暂停|恢复)?整[个份项条](?:一起)?(?:暂停|恢复)?)[。！!\s]*$/u.test(text.trim())
+    const sameScope = vpSelector || /^整[个份项条](?:训练)?(?:任务|安排|计划)?$/u.test(normalizedRef)
+    const confirmed = pending?.confirmWhole && sameScope && (explicitWhole || confirmation)
+    let row
+    if (confirmed) row=previous
+    else if (vpRequest && vpSelector && !previous && (!ref || normalizeRef(words).includes(normalizedRef))) {
+      rows=scope.filter(r=>isVpTrainingPlan(r) || (vpSubject.test(normalizedRef) && describes(r,ref)))
+      row=rows.length===1 ? rows[0] : null
+      if (!rows.length) return this.show(event,'VP训练')
+    } else row=this.resolve(ref,scope,context.menu,previous,user,words)
     const data={request:words,rows,call:edit,row,selection:pending?.selection,...(pending?.times && {times:pending.times,askedDay:pending.askedDay})}
     if (!row) return this.ask(event,data,'你说的是哪一项定时任务？可以直接回复序号或具体事项。',true)
     const current = this.rows(event).find(r=>r.id===row.id)
@@ -219,13 +283,33 @@ export class TaskDialog {
       patch=changes.patch
       data.selection = Object.fromEntries(['slotWeekday','slotTime'].filter(k=>patch[k]!=null).map(k=>[k,patch[k]]))
     }
-    const wholeTask=/整(?:个|条|项|份)|整个周期|所有时段|全部时段/.test(text)
+    const wholeTask=vpRequest ? explicitWhole || confirmed : /整(?:个|条|项|份)|整个周期|所有时段|全部时段/.test(text)
     const appliesToSlots=row.kind==='plan' || row.recurrence
     const slotText=(edit.slot && hasQuote(words,edit.slot) ? edit.slot : words).normalize('NFKC')
     const specifiedDays=daysIn(slotText)
     const specifiedTime=reminderClock(slotText)
     const partial = appliesToSlots && !wholeTask && (specifiedDays.length || specifiedTime)
-    if (partial && call.operation==='cancel') {
+    let changedVpDays
+    const savedVpDays=row.pausedVpWeekdays || []
+    const mixedVp = isVpTrainingPlan(row) && (hasOtherTraining(row.content) || hasOtherTraining(row.title) || savedVpDays.length)
+    if (vpRequest && !wholeTask && /[今明后]天|(?:本|这|下)(?:个)?(?:周|星期|礼拜|月)|(?:这|那|本)(?:一)?(?:场|次)|\d+月\d+|\d{4}[-/]\d/u.test(slotText))
+      return this.ask(event,{...data,confirmWhole:true},'这次指的是单次训练。要对整份训练计划的所有提醒应用这个改动吗？')
+    if (vpRequest && mixedVp && !wholeTask) {
+      const pause=call.operation==='pause'
+      const verb=pause ? '暂停' : '恢复'
+      if (row.paused && pause || !pause && !row.paused && !savedVpDays.length) {
+        this.pending.delete(user)
+        return this.bot.reply(event,pause ? '这份训练计划已经整份暂停，VP 和其他训练提醒都已暂停。' : '这份计划的 VP 训练提醒已经开启。',false,false)
+      }
+      if (row.paused || patch || specifiedTime) return this.ask(event,{...data,confirmWhole:true},
+        '这份计划还包含其他训练。要'+verb+'整份训练计划的所有提醒吗？')
+      const days=pause ? mixedVpDays(row.content) : savedVpDays
+      if (!days.length || specifiedDays.some(day=>!days.includes(day))) return this.ask(event,{...data,confirmWhole:true},
+        '现有训练规则无法确定要'+verb+'的 VP 训练日。这份计划还包含其他训练，要'+verb+'整份计划吗？')
+      changedVpDays=specifiedDays.length ? specifiedDays : days
+      patch={pausedVpWeekdays:pause ? [...new Set([...savedVpDays,...changedVpDays])].sort((a,b)=>a-b) :
+        savedVpDays.filter(day=>!changedVpDays.includes(day))}
+    } else if (partial && call.operation==='cancel') {
       if (specifiedDays.length>1) return this.ask(event,data,'要移除哪个时段？可以说原先的星期和钟点，或明确取消整项任务。')
       patch={removeSlot:true}
       if (specifiedDays.length) patch.slotWeekday=specifiedDays[0]
@@ -233,7 +317,10 @@ export class TaskDialog {
     } else if (partial && call.operation==='pause' && (row.slots?.length>1 || row.slots?.some(s=>!s.weekdays || s.weekdays.length>1) || row.recurrence?.weekdays?.length>1)) {
       return this.ask(event,data,'暂停会暂停这项任务的全部时段。你想暂停整项任务，还是只调整指定时段？')
     }
-    if (call.operation==='pause' || call.operation==='resume') patch={...patch,paused:call.operation==='pause'}
+    if (!changedVpDays && (call.operation==='pause' || call.operation==='resume')) {
+      patch={...patch,paused:call.operation==='pause'}
+      if (wholeTask && call.operation==='resume' && savedVpDays.length) patch.pausedVpWeekdays=[]
+    }
     this.pending.delete(user)
     let result
     try {
@@ -248,6 +335,13 @@ export class TaskDialog {
     // select the task which happened to move into the deleted row's position.
     const menu=this.valid(this.menus,user)
     if (menu && (call.operation!=='cancel' || patch?.removeSlot)) menu.rows=menu.rows.map(r=>r.id===row.id ? result : r)
+    if (changedVpDays) {
+      const task=weekdayNames(changedVpDays)+'的 VP 训练提醒'
+      const action=call.operation==='pause' ? '已暂停' : '已恢复'
+      const other=practice.test(row.content) ? '刷题日的提醒仍按原计划执行' : '其他训练日的提醒仍按原计划执行'
+      return this.bot.replyNotice(event,{kind:'scheduledTaskChanged',facts:{content:task,action,assistantJob:true},
+        anchors:{task,other},fallback:task+action+'，'+other+'。'})
+    }
     const title=taskLabel(result)
     const action=patch?.removeSlot ? '已移除指定时段' : {edit:'已修改',pause:'已暂停',resume:'已恢复',cancel:'已取消'}[call.operation]
     const schedule=call.operation==='cancel' && !patch?.removeSlot ? '' : result.schedule

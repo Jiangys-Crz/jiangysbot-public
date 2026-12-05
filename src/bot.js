@@ -26,7 +26,7 @@ import { trainingMessageForDate } from './training-plans.js'
 import { PersonalTaskService, personalPlanId } from './personal-tasks.js'
 import { VPHistoryDialog, readVPHistory } from './vp-history.js'
 import { ChecklistDialog } from './checklist-dialog.js'
-import { TaskDialog } from './task-dialog.js'
+import { TaskDialog, isVpTrainingPlan } from './task-dialog.js'
 
 const noArgs = (text) => (args) => args ? null : text
 const toolOutput = Symbol('toolOutput')
@@ -393,6 +393,7 @@ export class JiangysBot {
       // 提示词注入在第一层意图路由之前拦截，避免不可信文本影响任何能力调用。
       if (unsafePrompt(text)) { this.logger.warn('JiangysBot/Security', `block prompt_injection user=${this.userLabel(event)} session=${this.sessionDisplay(event)}`); if (addressedDirectly) await this.reply(event, this.config.value.bot.securityRefusal, false); return }
       if (inputText.startsWith('/')) {
+        if (event.message_type === 'private' && this.trainingQuestions.get(String(event.user_id))?.vpSubject) this.trainingQuestions.delete(String(event.user_id))
         if (addressedDirectly) await this.handleSlashCommand(event, inputText)
         return
       }
@@ -962,6 +963,52 @@ export class JiangysBot {
     return Number.isSafeInteger(minutes) && minutes !== 0 ? minutes : null
   }
 
+  async resolveVpReminderIntent(event, text, pending) {
+    const user = String(event.user_id)
+    const words = text.normalize('NFKC').trim().replace(/[。！!，,\s]+$/u, '')
+    const answer = /^(?:(?:对|是的?|嗯)[，,\s]*)?(?:我(?:是说|想|要))?(?:先)?(?:暂停|停一下)(?:提醒)?(?:吧|一下)?$|^(?:是|是的|对|对的|确认|确定|好|好的|没错)$/u
+    if (pending?.vpSubject && answer.test(words)) {
+      this.trainingQuestions.delete(user)
+      const context = this.taskDialog.context(event)
+      const matches = context.rows.filter(isVpTrainingPlan)
+      if (matches.length !== pending.vpRows.length || matches.some(row => !pending.vpRows.some(r => r.id === row.id && r.version === row.version))) {
+        await this.reply(event, '训练任务刚有变动，你想暂停哪项提醒？', false)
+        return true
+      }
+      await this.taskDialog.handle(event, {operation:'pause',reference:pending.vpSubject}, '暂停' + pending.vpSubject, context)
+      return true
+    }
+    if (pending?.vpSubject && /^(?:不|不是|不用|不要|算了|不用暂停|不要暂停|别停)(?:了|啦|吧)?$/u.test(words)) {
+      this.trainingQuestions.delete(user)
+      await this.reply(event, '好，原来的提醒照常。', false)
+      return true
+    }
+    const match = words.match(/^(?:请|帮我|麻烦)?(?:先)?(暂定|暂停|恢复)\s*(?:一下\s*)?(?:我的\s*)?(VP)(?:\s*(?:的|训练|计划|安排|提醒))*$/iu)
+    if (!match) {
+      // A yes to a later, unrelated question cannot authorize pausing this task.
+      if (pending?.vpSubject && !/拟|草案|制定|初步安排/u.test(words)) this.trainingQuestions.delete(user)
+      return false
+    }
+    const [,verb,subject] = match
+    const context = this.taskDialog.context(event)
+    const matches = context.rows.filter(isVpTrainingPlan)
+    if (!matches.length) return false
+    if (verb !== '暂定') {
+      this.trainingQuestions.delete(user)
+      await this.taskDialog.handle(event, {operation:verb === '暂停' ? 'pause' : 'resume',reference:subject}, text, context)
+      return true
+    }
+    const fallback = '你是想先暂停 VP 训练提醒吗？'
+    const suggested = await this.reminderQuestionText(text, fallback)
+    const question = /VP/i.test(suggested) && /暂停|先停/.test(suggested) && /^[^?？]+[?？]$/u.test(suggested) &&
+      !/不|别|取消|删除|还是|或者|几点|哪天|今天|每周|定在|日期|另外|再安排|全部|整[份项个]/u.test(suggested) && suggested.length < 45 ? suggested : fallback
+    const at = event.receivedAt || Date.now()
+    this.trainingQuestions.set(user, {text,question,turns:[{text,at}],vpSubject:subject,
+      vpRows:matches.map(({id,version})=>({id,version})),expires:Date.now()+600000})
+    await this.reply(event, question, false)
+    return true
+  }
+
   async runConversationTools(event, text) {
     const userId = String(event.user_id)
     const recent = this.recentUserQuestions(event, text)
@@ -972,6 +1019,10 @@ export class JiangysBot {
     }
     const privateChat = event.message_type === 'private'
     const authorizedPrivate = privateChat && this.privateAllowed(userId)
+    if (authorizedPrivate && this.config.value.trainingPlans?.enabled) {
+      if (await this.resolveVpReminderIntent(event, text, pending)) return true
+      if (pending?.vpSubject && !this.trainingQuestions.has(userId)) pending = null
+    }
     const canManage = authorizedPrivate && this.config.value.reminders?.enabled && this.reminders.allowed(userId)
     if (canManage) {
       const followup = takeReminderDeliveryFollowup(this,event,text)
@@ -1011,12 +1062,20 @@ export class JiangysBot {
       checklists:checklist.groups, latestChecklist:continuingList ? checklist.sources.indexOf(checklist.current)+1 : undefined, checklistOnly:Boolean(compound || continuingList), taskCatalog:taskContext.taskCatalog, pendingTask:taskContext.pendingTask, lastTaskIndex:taskContext.lastTaskIndex, taskOnly: event.taskOnly,
       privateChat, admin: this.isAdmin(event), recent, lastQuery: this.followUpTopic(event),
       pendingVP:authorizedPrivate ? this.vpHistoryDialog.pending(userId)?.question : undefined,
-      preferences, currentPlans, hasRecentDelivery, imageDescription: event.imageDescription, pendingPlan: privateChat && Boolean(pending),
+      preferences, currentPlans, hasRecentDelivery, imageDescription: event.imageDescription,
+      pendingPlan:authorizedPrivate && pending && !pending.once ? {request:pending.text, question:pending.question} : undefined,
       now:turn.at, answeringReminderTime, answeringPlanTime, lastConfirmedReminder,
       pendingOnce:authorizedPrivate && pending?.once ? {task:pending.once.summary || pending.once.target, question:pending.question} : undefined,
       pendingReminder: reminderQuestion ? {topic: reminderQuestion.topic, request:reminderQuestion.text, question:reminderQuestion.question,
         history:(reminderQuestion.turns || []).map(t => ({text:t.text,beijingTime:shanghaiDateTime(t.at)}))} : undefined,
     })
+    const declaredPlanAnswer = calls.some(call => call.name === 'plan' && call.continuation) &&
+      !/^(?:如果|假如|举例|引用|“|「)|(?:会怎样|会发生什么|还是|或者)/.test(text.trim())
+    event.answeringPlanTime = answeringPlanTime || Boolean(pending?.once && declaredPlanAnswer)
+    if (authorizedPrivate && pending && !answeringPlanTime && !declaredPlanAnswer) {
+      if (this.trainingQuestions.get(userId) === pending) this.trainingQuestions.delete(userId)
+      pending = null
+    }
     if (canManage && calls.some(call=>call.name==='delivery_explanation')) return explainReminderDelivery(this,event,text)
     const vpFeedback = calls.find(c => c.name === 'vp_history')
     if (vpFeedback) return this.vpHistoryDialog.handle(event,text,vpFeedback.continuation === true)
@@ -1036,13 +1095,6 @@ export class JiangysBot {
       return true
     }
     if (authorizedPrivate && taskContext.pending) this.taskDialog.pending.delete(userId)
-    const declaredPlanAnswer = calls.some(call => call.name === 'plan' && call.continuation) &&
-      !/^(?:如果|假如|举例|引用|“|「)|(?:会怎样|会发生什么|还是|或者)/.test(text.trim())
-    event.answeringPlanTime = answeringPlanTime || Boolean(pending?.once && declaredPlanAnswer)
-    if (authorizedPrivate && pending?.once && !event.answeringPlanTime) {
-      this.trainingQuestions.delete(userId)
-      pending = null
-    }
     if (authorizedPrivate && reminderQuestion && !answeringReminderTime && !calls.some(c => c.continuation || c.name === 'clarify')) this.reminderQuestions.delete(userId)
     if (calls.length === 1 && calls[0].name === 'conversation') return false
     const results = []
@@ -1248,9 +1300,11 @@ export class JiangysBot {
     const currentPlans = this.trainingPlans?.list().filter(plan => plan.userId === userId) || []
     const request = followup ? pending.once : await interpretPlan(this.ai, text, {recent, pending, currentPlans, now,
       verifyReminderTime:true, turns, vpPreference: this.store.users?.[userId]?.assistantPreferences?.vp})
+    if (pending && this.trainingQuestions.get(userId) !== pending) return true
     if (!request) return false
     if (request.action === 'clarify') {
-      this.trainingQuestions.set(userId, {text: turns.map(t=>t.text).join('\n').slice(-2000), turns, expires:Date.now()+600000})
+      this.trainingQuestions.set(userId, {text: turns.map(t=>t.text).join('\n').slice(-2000), question:request.question,
+        turns, expires:Date.now()+600000})
       await this.reply(event, request.question, false)
       return true
     }
