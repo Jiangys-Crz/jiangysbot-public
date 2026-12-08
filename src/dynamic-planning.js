@@ -595,6 +595,24 @@ function validatedMessage(draft, selected) {
   return message
 }
 
+// The QQ sender appends verified links. Models sometimes put a repository
+// link in their prose too. Convert only exact, selected repository URLs.
+function githubCitations(message, selected, sources) {
+  if (typeof message !== 'string') return message
+  const verified = new Map(selected.filter(id => sources[id-1]?.githubMethod)
+    .map(id => [sources[id-1].url.toLowerCase(), id]))
+  if (!verified.size) return message
+  const repoLink = /(?:https?:\/\/|(?<![\w.@/-]))github\.com\/[\w.-]+\/[\w.-]+\/?(?=$|[\s，。；、！？）)\]」”])/gi
+  return message.replace(/\[([^\]\n]*)\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/?)\)/gi, (whole,label,url) => {
+    const id = verified.get(url.replace(/\/$/,'').toLowerCase())
+    return id ? label+' ['+id+']' : whole
+  }).replace(repoLink, url => {
+    const normalized = (/^github\./i.test(url) ? 'https://'+url : url).replace(/\/$/,'').toLowerCase()
+    const id = verified.get(normalized)
+    return id ? '['+id+']' : url
+  })
+}
+
 function conflictsWithDay(message, targetDate, deliveryDate) {
   if (typeof message !== 'string') return false
   const abs = /(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]/g
@@ -811,7 +829,7 @@ export async function generateDailyPlan(ai, web, plan, context = {}) {
       return {id:i+1, ...info, ...((vpRules || practiceDay) && {previouslySelected})}
     }) }
   let writer = mode === 'training' ? WRITE_PLAN : WRITE_ASSISTANT_RESULT
-  if (selection.tools.some(tool => tool.type === 'github' || githubTrendTopic(tool.query))) writer += '\n推荐开源项目时每项简短说明实际用途，引用对应仓库。GitHub Trending 的期间新增星数和 GitHub 搜索结果的累计星数口径不同；仅引用来源明确提供的数值。多个主题分别给出本次结果，某类资料未取得时明确告知。'
+  if (selection.tools.some(tool => tool.type === 'github' || githubTrendTopic(tool.query))) writer += '\n推荐开源项目时每项简短说明实际用途。正文引用 [id]；sources 填对应数字。程序自动附上仓库链接，即便用户要求链接也只写编号，避免在正文拼网址。GitHub Trending 的期间新增星数和 GitHub 搜索结果的累计星数口径不同；仅引用来源明确提供的数值。多个主题分别给出本次结果，某类资料未取得时明确告知。'
   if (selection.tools.some(t => t.type === 'weather')) writer += '\n只引用 weather 工具中与目标日期和地点一致的有效预报。available 为 false 时说明对应地点缺少预报。不要补写未返回的温度、降水概率或其他城市和日期的天气。'
   if (mode==='general' && datedPlan) writer+='\n把目标日期当天的个人安排写成可同时用于前晚预告和当日提醒的正文。使用绝对日期、实际活动和时段；按用户的主题安排。'
   if (selection.tools.some(tool => tool.type === 'research' || tool.type === 'headlines')) writer += '\n' + RESEARCH_EVIDENCE
@@ -865,6 +883,7 @@ export async function generateDailyPlan(ai, web, plan, context = {}) {
   let selected = [...new Set(draft.sources)]
   if (mode !== 'training') selected = selected.slice(0,4)
   else if (selected.length > 1 && !multipleTrainingSources(draft)) throw new Error('训练主项尚未确定。')
+  if (mode !== 'training') draft.message = githubCitations(draft.message,selected,sources)
   const message = mode === 'training' ? trainingMessage(draft,selected) : validatedMessage(draft,selected)
   if (!message) throw new Error('计划正文或资料引用无效。')
   if (sources.length && selection.tools.length && !selected.length) throw new Error('计划未引用所查到的可用资料。')

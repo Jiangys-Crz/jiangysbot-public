@@ -662,3 +662,18 @@ test('定时简报由 AI 分别选择 GitHub 榜单与新闻，交付两个主�
   assert.match(reply,/news\.example\.org\/report/)
   await assert.rejects(generateDailyPlan(model([lookup,{message:'有新评测。[2]',sources:[2]}]),web,plan),/缺少本次委托所查的来源/)
 })
+
+test('模型在正文再次附仓库网址时只展示一次已核实链接，未选仓库仍被拒绝', async () => {
+  const row={title:'sample/Tools',url:'https://github.com/sample/Tools',method:'trending',source:'GitHub Trending 周榜'}
+  const web={githubProjects:async()=>[row,{...row,title:'other/T',url:'https://github.com/other/T'}]}
+  const plan={mode:'research',target:'挑一个 GitHub 本周热门项目，附仓库链接'}
+  const run=message=>generateDailyPlan(model([{tools:[{type:'github',period:'weekly'}]},{message,sources:[1]}]),web,plan)
+  for (const body of ['可以用它检查日志。\nhttps://github.com/sample/Tools','可以用 [Tools](https://github.com/sample/tools) 检查日志。','工具仓库见 github.com/sample/Tools。']) {
+    const text=await run(body)
+    assert.equal((text.match(/https:\/\/github\.com/gi)||[]).length,1)
+    assert.match(text,/GitHub Trending 周榜\nhttps:\/\/github\.com\/sample\/Tools/)
+  }
+  for (const url of ['https://github.com/other/T','https://github.com/sample/Tools/issues','https://somewhere.example/Tools']) {
+    await assert.rejects(run('推荐 '+url), /无效/)
+  }
+})
