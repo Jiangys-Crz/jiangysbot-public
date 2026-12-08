@@ -48,6 +48,18 @@ test('旧库同日调度前缀可以去掉，真实活动时间按原话或实�
   assert.equal(apply(task.content,{items:[{text:'交作业'}]}),task.content)
 })
 
+test('只补钟点时保留用户原本的事项、技术名词与括号', () => {
+  const at='2026-12-07T21:51:00+08:00'
+  for (const content of ['给DemoView加封面预览（双页）','3D打印展品','一起整理周五展览的资料']) {
+    const request=item('提醒我明天'+content,at)
+    const model='2026-12-08 10:00 明天（ ） 给项目加展示'
+    assert.match(resolve([request],model).question,/几点/)
+    const result=resolve([request,item('10:00',at)],model).parsed
+    assert.equal(result.dueAt.toISOString(),'2026-12-08T02:00:00.000Z')
+    assert.equal(result.content,content)
+  }
+})
+
 test('白天缺少时间要追问，已有事项可以单独补一个时间', () => {
   const start = item('提醒我带借书证','2026-12-01T06:15:00+08:00')
   assert.match(resolve([start],'08:00带借书证').question,/几点/)

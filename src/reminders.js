@@ -6,6 +6,7 @@ import { taskInstructionFields, prepareTaskRecord } from './task-record.js'
 import { indexTaskRecord } from './task-retrieval.js'
 import { SendPacer } from './human-delay.js'
 import { normalizeLegacyReminderContent } from './reminder-content.js'
+import { checkReminderCalendar, ReminderCalendarError } from './notice-calendar.js'
 import { DATA_DIR, extractQQ, isQQOpenId, readJson, shanghaiDate, shanghaiDateTime, textToList, writeJson } from './utils.js'
 
 const OFFSET = 8 * 3600000
@@ -686,7 +687,17 @@ export class ReminderService {
   async prepareOccurrence(task, now) {
     const deliveryDate = shanghaiDate(new Date(now))
     if (task.prepared?.dueAt === task.dueAt && task.prepared.text &&
-        (task.job || task.prepared.deliveryDate === deliveryDate)) return task.prepared.text
+        (task.job || task.prepared.deliveryDate === deliveryDate)) {
+      const content = normalizeLegacyReminderContent(task)
+      if (content === task.content) return task.prepared.text
+      // A saved retry can contain the pre-upgrade interpretation of “明天”.
+      try {
+        checkReminderCalendar(task.prepared.text, {content, deliveryDate, scheduledDate:shanghaiDate(new Date(task.dueAt))})
+        return task.prepared.text
+      } catch (error) {
+        if (!(error instanceof ReminderCalendarError)) throw error
+      }
+    }
     if (task.job && !this.runJob) throw new Error('未配置到期任务处理器。')
     const result = task.job ? await this.runJob(structuredClone(task), Number(now)) : await this.deliveryText(task, now)
     if (typeof result !== 'string' || !result.trim() || result.length > 16000 || /\[CQ:/i.test(result)) throw new Error('到期任务未能生成有效内容。')

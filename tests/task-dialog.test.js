@@ -20,10 +20,11 @@ async function fixture(t) {
   const bot=new JiangysBot(config,{}, {}, logger,{},null,{trainingPlans:plans})
   bot.reminders.file=path.join(dir,'alarms.json')
   t.after(async()=>{ clearInterval(plans.timer);clearInterval(bot.reminders.timer); await fs.rm(dir,{recursive:true,force:true}) })
-  const messages=[], inputs=[], routes=[]
+  const messages=[], inputs=[]
+  let route
   bot.reply=async(_,m)=>messages.push(m)
   bot.ai={async complete(msg,o){
-    if (o.tools) { inputs.push(JSON.parse(msg[1].content));return [routes.shift()] }
+    if (o.tools) { inputs.push(JSON.parse(msg[1].content));return [route] }
     if (o.label==='编写定时任务提示词') {
       const {content}=JSON.parse(msg[1].content)
       return JSON.stringify({subject:content,prompt:'请用一句话提醒本人'+content+'。'})
@@ -31,13 +32,52 @@ async function fixture(t) {
     throw new Error('源数据回执')
   }}
   const event={message_type:'private',qqOfficial:true,user_id:user,receivedAt:at}
-  const ask=async(text,choice,evt=event)=>{routes.push(choice); await bot.runConversationTools({...evt},text);return messages.at(-1)}
+  const ask=async(text,choice,evt=event)=>{route=choice; await bot.runConversationTools({...evt},text);return messages.at(-1)}
   const add=(content,clock='08:00',owner=user)=>bot.reminders.add({...event,user_id:owner},{content,dueAt:new Date('2026-12-02T'+clock+':00+08:00')})
   await add('带借书证')
   await add('私人物品','10:00',other)
   const plan=await bot.personalTasks.addPlan(user,{mode:'training',target:'模拟区域赛',planText:'区域赛训练',slots:[{time:'13:30',dayOffset:0,weekdays:[1,3]}]})
   return {bot,plans,plan,event,ask,add,inputs,messages}
 }
+
+test('私聊续答新闻推送钟点，同类新闻与天气可分别查询和改期',async t=>{
+  const {bot,plans,event,ask}=await fixture(t)
+  const fallback=bot.ai.complete.bind(bot.ai)
+  let interpretation
+  bot.ai.complete=async (messages,options)=>options.label==='理解自主计划'
+    ? JSON.stringify(interpretation) : fallback(messages,options)
+  const immediateNews={function:{name:'headlines',arguments:'{}'}}
+  const save=(summary,time,evidence,extra={})=>({
+    action:'save',mode:'headlines',summary,cadence:'daily',
+    slots:[{time,evidence,dayOffset:0,calendarEvidence:'每天'}],...extra,
+  })
+  const subscriptions=()=>plans.list().filter(row=>row.mode!=='training')
+  interpretation=save('AI新闻','09:00','每天')
+  assert.match(await ask('每天给我推送一些AI新闻',immediateNews),/几点/)
+  assert.equal(subscriptions().length,0)
+  interpretation=save('AI新闻','08:00','八点')
+  await ask('早上八点',immediateNews)
+  const [first]=subscriptions()
+  assert.equal(first.slots[0].time,'08:00')
+  assert.match(first.target,/AI新闻/)
+  interpretation=save('天文新闻','09:00','09:00',{revise:true})
+  await ask('每天09:00给我推送天文新闻',immediateNews)
+  interpretation=save('成都天气','09:00','09:00',{mode:'general',datedPlan:false,weatherCity:'成都'})
+  await ask('每天09:00给我推送成都天气预报',immediateNews)
+  const rows=subscriptions()
+  assert.equal(rows.length,3)
+  const astronomy=rows.find(row=>row.target.includes('天文新闻'))
+  const weather=rows.find(row=>row.target.includes('成都天气'))
+  assert.ok(astronomy);assert.ok(weather)
+  assert.doesNotMatch(astronomy.target,/AI新闻/)
+  const listed=await ask('我的天文新闻订阅几点发？',tool('list',{reference:'天文新闻'}))
+  assert.match(listed,/天文新闻/);assert.doesNotMatch(listed,/AI新闻|成都天气/)
+  await ask('把AI新闻推送改到20:00',tool('edit',{reference:'AI新闻',when:'20:00'}))
+  const stored=plans.list().filter(row=>row.userId===event.user_id)
+  assert.equal(stored.find(row=>row.taskId===first.taskId && row.mode==='headlines').slots[0].time,'20:00')
+  assert.equal(stored.find(row=>row.taskId===astronomy.taskId && row.mode==='headlines').slots[0].time,'09:00')
+  assert.equal(stored.find(row=>row.taskId===weather.taskId && row.mode==='general').slots[0].time,'09:00')
+})
 
 test('统一列表后按显示序号管理，按指定星期调整训练并保留其他日期',async t=>{
   const {bot,plans,ask,inputs}=await fixture(t)
@@ -160,6 +200,60 @@ test('暂停和恢复通过统一任务目录管理，群聊没有个人任务�
 })
 
 const vpSlots=[{time:'09:00',dayOffset:0},{time:'21:00',dayOffset:1}]
+
+test('官方私聊取消每日训练：选序号后确认整份，保留独立任务',async t=>{
+  const {bot,plans,event,messages}=await fixture(t)
+  const selected=await bot.personalTasks.addPlan(user,{mode:'training',target:'每周二、四下午 VP，其余日练算法题',planText:'蓝队每日算法训练',slots:vpSlots})
+  const snapshot=()=>plans.list().map(p=>p.taskId)
+  const before=snapshot()
+  let routeCalls=0
+  const history=[]
+  Object.assign(bot.store,{increment:async()=>{},appendConversation:async()=>{},getContext:()=>history,
+    addContext:(_event,role,content)=>history.push({role,content,userId:user})})
+  bot.reply=async(e,content)=>{messages.push(content);bot.store.addContext(e,'assistant',content)}
+  bot.ai.complete=async(_,opts)=>{
+    if (opts.tools) { routeCalls++;return [tool('cancel',{reference:'每日训练安排'})] }
+    throw Error('使用事实回执')
+  }
+  const send=message=>bot.handleEvent({...event,post_type:'message',self_id:'bot',message,sender:{}})
+  await send('取消现在的每日训练安排')
+  assert.match(messages.at(-1),/1\..*蓝队每日算法训练/u)
+  assert.deepEqual(snapshot(),before)
+  await send('1')
+  assert.match(messages.at(-1),/取消.*整项.*09:00.*21:00/u)
+  assert.deepEqual(snapshot(),before)
+  await send('对的')
+  assert.match(messages.at(-1),/已取消.*蓝队每日算法训练/u)
+  assert.deepEqual(snapshot(),before.filter(id=>id!==selected.taskId))
+  assert.equal(routeCalls,1)
+})
+
+test('取消确认要与最新问题、任务版本一致，指定晚间时段只改对应时间',async t=>{
+  const {bot,event,ask,add}=await fixture(t)
+  const plan=await bot.personalTasks.addPlan(user,{mode:'training',target:'基础训练',planText:'基础训练',slots:vpSlots})
+  const current=()=>bot.personalTasks.list(user,at).find(row=>row.id.endsWith(plan.taskId))
+  const askToCancel=()=>ask('取消每天的基础训练',tool('cancel',{reference:'基础训练'}))
+  await askToCancel()
+  assert.match(await ask('不是整份，只取消21:00的提醒',tool('cancel',{continuation:true,slot:'21:00'})),/调整|更新|改好|移除|已改/u)
+  assert.deepEqual(current().slots,[vpSlots[0]])
+  await askToCancel()
+  await ask('不取消了',tool('cancel',{continuation:true}))
+  assert.ok(current())
+  await askToCancel()
+  await bot.personalTasks.update(user,current(),{content:'训练目标已改'},at,event)
+  await ask('对的',tool('cancel',{continuation:true}))
+  assert.equal(current().content,'训练目标已改')
+  const task=await add('登记器材')
+  await askToCancel()
+  bot.store.getContext=()=>[{role:'assistant',content:'现在要查考试吗？'}]
+  await ask('对的',tool('cancel',{continuation:true}))
+  assert.ok(current())
+  assert.ok(bot.reminders.taskFor(user,task.id))
+  delete bot.store.getContext
+  await askToCancel()
+  await ask('取消考研英语的整份计划',tool('cancel',{continuation:true,reference:'考研英语'}))
+  assert.ok(current())
+})
 function vpFixture(bot,event,messages) {
   return {
     add:(target,planText='我的竞赛训练')=>bot.personalTasks.addPlan(user,{mode:'training',target,planText,slots:vpSlots}),

@@ -2,6 +2,7 @@ import { chineseNumber, parseCalendarRule, reminderClock } from './reminders.js'
 import { retrieveTaskRows } from './task-retrieval.js'
 import { taskListQuery } from './task-list-query.js'
 import { resolveReminderWhen } from './reminder-time.js'
+import { menuOrdinal } from './activity-menu.js'
 import { shanghaiDateTime, shanghaiTime } from './utils.js'
 
 const TTL = 10 * 60000
@@ -9,6 +10,7 @@ const labels = {reminder:'普通提醒',training:'训练',general:'个人安排'
 const numeral = /^(?:第\s*)?([\d零一二两三四五六七八九十百]+)\s*(?:个|条|项|号)?(?:任务|提醒|计划)?$/
 const recent = /刚才|刚刚|上一(?:个|条|项)|刚(?:建|加|设)/
 const pointedTask = /^(?:它|[这那](?:个|项|条|份)(?:的)?(?:定时)?(?:任务|训练|计划|提醒|安排)?|[这那](?:项|条)?提醒)$/u
+const yes = /^(?:是的?|对的?|没错|确定|确认|可以|好[的啊]?)[。！!\s]*$/u
 const denied = /^(?:如果|假如|例如|比如|举例|引用|“|「)|(?:不要|不用|不想|别)(?:再|帮我)?(?:取消|删除|改|推迟|提前|停止|暂停|恢复)|(?:会怎样|会发生什么)/
 const actions = {pause:/暂停|暂时.{0,6}停|先.{0,3}停|停一(?:下|阵|段)/,resume:/恢复|重启|继续|重新(?:开|启)|取消暂停/,edit:/改|调[整到成至为]|(?:移|挪|设)[到至为]|提前|推[迟后]|延[迟后]|挪|换|变[更成]|加上|比(?:原来|之前|刚才)(?:的时间)?[早晚]|[早晚](?:一?点儿?|一?些)(?=提醒|叫我|喊我|发|吧|[，。！!\s]|$)/, cancel:/取消|撤销|停止|停掉|停了|删[除去掉了]?|关掉|不(?:用|要)(?:再)?(?:定时|提醒|推送|发)|别(?:再)?(?:提醒|推送|发)/}
 
@@ -179,11 +181,52 @@ export class TaskDialog {
 
   async ask(event, data, reason, choices=false) {
     const user = String(event.user_id)
-    const question = data.confirmWhole ? reason : await this.bot.reminderQuestionText(data.request, reason, !!data.askedDay)
+    const selectingCancel = choices && data.call.operation==='cancel' && data.rows.length>0
+    const question = selectingCancel ? (data.rows.length===1 ? '你指的是下面这项安排吗？可以回复“对的”或“1”。' : '你想取消哪一项？回复序号就行。') :
+      data.confirmWhole ? reason : await this.bot.reminderQuestionText(data.request, reason, !!data.askedDay)
     // Present the same numbered rows the next response is allowed to address.
-    if (choices) this.menus.set(user,{rows:data.rows,expires:Date.now()+TTL})
-    this.pending.set(user,{...data,question,expires:Date.now()+TTL})
-    await this.bot.reply(event,question + (choices && data.rows.length ? '\n'+formatRows(data.rows) : ''),false,false)
+    const message=question + (choices && data.rows.length ? '\n'+formatRows(data.rows) : '')
+    const entry={...data,question,message,selectingCancel,expires:Date.now()+TTL}
+    await this.bot.reply(event,message,false,false)
+    if (choices) this.menus.set(user,{rows:data.rows,expires:entry.expires})
+    this.pending.set(user,entry)
+  }
+
+  async answerCancellation(event,text) {
+    const user=String(event.user_id)
+    const entry=this.valid(this.pending,user)
+    if (entry?.call.operation!=='cancel' || (!entry.selectingCancel && !entry.confirmWhole)) return false
+    // A number or "yes" is meaningful only for the last question actually shown.
+    const lastReply=this.bot.store.getContext?.(event)?.findLast(turn=>turn.role==='assistant')
+    if (lastReply && lastReply.content!==entry.message.slice(0,1500)) {
+      this.pending.delete(user)
+      return false
+    }
+    const words=text.normalize('NFKC').trim()
+    if (event.imageDescription || event.visuals?.length || event.quotedText) {
+      this.pending.delete(user)
+      return false
+    }
+    if (/^(?:不|不对|不是|算了|先不(?:取消)?|不取消了?|不用了|保留原安排)[。！!]*$/u.test(words)) {
+      this.pending.delete(user)
+      await this.bot.reply(event,'好，保留原安排。',false,false)
+      return true
+    }
+    const ordinal=entry.selectingCancel ? menuOrdinal(words,entry.rows.length) : null
+    if (ordinal===null && !yes.test(words)) return false
+    const context=this.context(event)
+    if (context.pending!==entry) return false
+    if (entry.selectingCancel) {
+      const index=ordinal ?? (entry.rows.length===1 ? 1 : 0)
+      const selected=entry.rows[index-1]
+      if (!selected) {
+        await this.bot.reply(event,entry.message,false,false)
+        return true
+      }
+      context.selectedForCancel=selected
+    }
+    await this.handle(event,{operation:'cancel',continuation:true},words,context)
+    return true
   }
 
   resolve(ref, rows, menu, previous, user, words) {
@@ -292,9 +335,17 @@ export class TaskDialog {
       !/不(?:是|用|要|想|必)|别|仅|只是|只[停恢]/u.test(text)
     const confirmation = /^(?:是的?|对的?|确定|确认|可以|好[的啊]?|(?:就)?(?:暂停|恢复)?整[个份项条](?:一起)?(?:暂停|恢复)?)[。！!\s]*$/u.test(text.trim())
     const sameScope = vpSelector || /^整[个份项条](?:训练)?(?:任务|安排|计划)?$/u.test(normalizedRef)
-    const confirmed = pending?.confirmWhole && sameScope && (explicitWhole || confirmation)
+    if (pending?.confirmWhole && call.operation==='cancel' && explicitWhole &&
+        !/^(?:(?:好的?|是的?|对的?|确认|确定)[，,\s]*)?(?:那就|请|帮我)?(?:取消|删除|撤销|停掉)?(?:这)?(?:整[份项个条](?:训练)?(?:安排|计划|任务|提醒|周期)?|所有时段|全部时段)(?:吧)?[。！!\s]*$/u.test(text.trim())) {
+      // A newly named plan starts its own request even if the model marked it
+      // as confirmation of the earlier deletion.
+      this.pending.delete(user)
+      return this.handle(event,{...call,continuation:false},text,{...context,pending:null})
+    }
+    const confirmed = pending?.confirmWhole && (sameScope || call.operation==='cancel') && (explicitWhole || confirmation || yes.test(text.trim()))
     let row
-    if (confirmed) row=previous
+    if (pending && context.selectedForCancel) row=context.selectedForCancel
+    else if (confirmed) row=previous
     else if (vpRequest && vpSelector && !previous && (!ref || normalizeRef(words).includes(normalizedRef))) {
       rows=scope.filter(r=>isVpTrainingPlan(r) || (vpSubject.test(normalizedRef) && describes(r,ref)))
       row=rows.length===1 ? rows[0] : null
@@ -323,11 +374,19 @@ export class TaskDialog {
       patch=changes.patch
       data.selection = Object.fromEntries(['slotWeekday','slotTime'].filter(k=>patch[k]!=null).map(k=>[k,patch[k]]))
     }
-    const wholeTask=vpRequest ? explicitWhole || confirmed : /整(?:个|条|项|份)|整个周期|所有时段|全部时段/.test(text)
+    const wholeTask=confirmed || (vpRequest || call.operation==='cancel' ? explicitWhole : /整(?:个|条|项|份)|整个周期|所有时段|全部时段/.test(text))
     const appliesToSlots=row.kind==='plan' || row.recurrence
-    const slotText=(edit.slot && hasQuote(words,edit.slot) ? edit.slot : words).normalize('NFKC')
-    const specifiedDays=daysIn(slotText)
+    const slotText=(pending?.confirmWhole && call.operation==='cancel' ? text :
+      edit.slot && hasQuote(words,edit.slot) ? edit.slot : words).normalize('NFKC')
+    const daily=call.operation==='cancel' && /每天|每日|天天/u.test(slotText)
+    const specifiedDays=daysIn(daily ? slotText.replace(/每天|每日|天天/gu,'') : slotText)
     const specifiedTime=reminderClock(slotText)
+    if (appliesToSlots && call.operation==='cancel' && !wholeTask && !specifiedTime && !specifiedDays.length) {
+      if (/只(?:想|需|要|取消|删)|不是整|上午|早[上晨]|中午|下午|晚[上下间]/u.test(slotText))
+        return this.ask(event,data,'你想移除哪个时段？原定时段是'+row.schedule+'，可以直接告诉我具体钟点。')
+      if (daily || pending?.confirmWhole) return this.ask(event,{...data,confirmWhole:true},
+        '要取消「'+listTitle(row)+'」的整项定时安排吗？原定时段是'+row.schedule+'。')
+    }
     const partial = appliesToSlots && !wholeTask && (specifiedDays.length || specifiedTime)
     let changedVpDays
     const savedVpDays=row.pausedVpWeekdays || []

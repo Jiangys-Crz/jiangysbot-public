@@ -36,13 +36,18 @@ export class AIService {
     if (!apiKey) throw new Error('尚未配置 AI API Key')
     const maxRetries = Math.max(1, Number(options.maxRetries ?? cfg.maxRetries))
     const retryDelayMs = Math.max(0, Number(options.retryDelayMs ?? cfg.retryDelayMs))
+    // The official DeepSeek endpoint shares its output budget with reasoning.
+    // Drafting a task record and checking a saved plan need only the final result.
+    const direct = options.directResult && new URL(baseUrl).origin === 'https://api.deepseek.com' &&
+      /^(?:deepseek-v4-(?:flash|pro)|deepseek-flash)$/i.test(model)
+    const format = direct && options.jsonObject ? {response_format:{type:'json_object'}} : {}
     let last
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
       const startedAt = Date.now()
       try {
         const inputChars = messages.reduce((sum, item) => sum + String(item.content || '').length, 0)
         this.logger.info('JiangysBot/AI', `${label} request model=${model} attempt=${attempt + 1}/${maxRetries} messages=${messages.length} input=${inputChars}chars`)
-        const response = await fetch(this.endpoint(baseUrl), { method: 'POST', signal: AbortSignal.timeout(options.timeoutMs || 60000), headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model, messages, ...(options.tools ? { tools: options.tools, tool_choice: options.toolChoice ? {type:'function',function:{name:options.toolChoice}} : 'auto' } : {}), temperature: options.temperature ?? cfg.temperature, max_tokens: options.maxTokens || cfg.maxOutputTokens }) })
+        const response = await fetch(this.endpoint(baseUrl), { method: 'POST', signal: AbortSignal.timeout(options.timeoutMs || 60000), headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model, messages, ...(direct && {thinking:{type:'disabled'}}), ...format, ...(options.tools ? { tools: options.tools, tool_choice: options.toolChoice ? {type:'function',function:{name:options.toolChoice}} : 'auto' } : {}), temperature: options.temperature ?? cfg.temperature, max_tokens: options.maxTokens || cfg.maxOutputTokens }) })
         if (!response.ok) throw new Error(`AI HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`)
         const data = await response.json(); const message = data.choices?.[0]?.message || {}; const content = message.content?.trim(); const reasoningLength = String(message.reasoning_content || '').length; const usage = data.usage || {}
         if (options.tools) {
@@ -50,6 +55,7 @@ export class AIService {
           this.logger.info('JiangysBot/AI', `${label} tools=${message.tool_calls.map(call => call.function?.name).join(',')} elapsed=${Date.now() - startedAt}ms`)
           return message.tool_calls
         }
+        if (options.directResult && data.choices?.[0]?.finish_reason === 'length') throw new Error('AI 输出达到长度上限，结果不完整')
         if (!content) throw new Error('AI 返回内容为空')
         this.logger.info('JiangysBot/AI', `${label} response model=${model} elapsed=${Date.now() - startedAt}ms output=${content.length}chars tokens=${usage.total_tokens ?? 'unknown'}`)
         if (reasoningLength) this.logger.info('JiangysBot/Reasoning', `${label} 思考摘要：模型完成 ${reasoningLength} 字内部推理，原始思考链已隐藏；仅记录最终回答与耗时`)

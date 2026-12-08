@@ -29,6 +29,6 @@ export async function reviewTrainingOccurrence(ai, plan, context) {
       deliveryDate: context.date, slot: context.slot, targetDate: context.targetDate,
       subject: plan.subject, prompt: plan.prompt, task: plan.target, saved: context.previous,
     }) },
-  ], { label: '复核已确定的当日计划', maxTokens: 850, timeoutMs: 30000, maxRetries: 1 })
+  ], { label: '复核已确定的当日计划', directResult:true, maxTokens:1600, timeoutMs:30000, maxRetries:2 })
   if (typeof decision !== 'string' || decision.trim() !== 'send_saved_plan') throw new Error('AI 尚未确认发送已保存的当日安排。')
 }

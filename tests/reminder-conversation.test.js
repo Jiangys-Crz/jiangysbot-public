@@ -81,6 +81,20 @@ test('普通提醒追问保留原事项和日期，仅本次私聊回答能承�
   assert.equal(dialog.bot.reminderQuestions.has(owner),false)
 })
 
+test('次日提醒补答钟点时，保存的是用户原事项',async()=>{
+  const at=Date.parse('2026-12-07T21:51:00+08:00')
+  const dialog=setup([
+    replyTool('clarify',{topic:'remind',args:'几点提醒你？'}),
+    replyTool('remind',{continuation:true,args:'2026-12-08 10:00 明天（周二）给 Demo View 更新展示'}),
+  ],[],()=>at)
+  await dialog.send('提醒我明天给DemoView加封面预览（双页）')
+  assert.equal(dialog.commands.length,0)
+  await dialog.send('10:00')
+  assert.equal(dialog.commands.length,1)
+  assert.equal(dialog.commands[0].parsed.content,'给DemoView加封面预览（双页）')
+  assert.equal(dialog.commands[0].parsed.dueAt.toISOString(),'2026-12-08T02:00:00.000Z')
+})
+
 test('午夜前的明天绑定原发言日期，午夜后的最新日期修正绑定回答日期',async t=>{
   let now=Date.parse('2026-12-01T23:58:00+08:00')
   t.mock.method(Date,'now',()=>now)

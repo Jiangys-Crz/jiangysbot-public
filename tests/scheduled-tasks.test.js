@@ -3,7 +3,9 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { scheduledTaskInput, scheduledTaskMessage, ScheduledTaskService } from '../src/scheduled-tasks.js'
+import { composeScheduledBroadcast, scheduledTaskInput, scheduledTaskMessage, ScheduledTaskService } from '../src/scheduled-tasks.js'
+import { JiangysBot } from '../src/bot.js'
+import { defaults } from '../src/config.js'
 
 const logger = { info() {}, warn() {} }
 
@@ -11,6 +13,125 @@ const model = {
   async draftTask({content}) { return {subject:content,prompt:'请给收件人发一句关于'+content+'的消息。'} },
   async compose(task) { assert.ok(task.prompt); return '现在'+task.content+'。' },
 }
+
+test('后台定时群发在每次到点时搜索并注明新闻来源，重启重试只补发漏掉的图片', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'scheduled-web-'))
+  t.after(() => fs.rm(dir, {recursive:true, force:true}))
+  const file = path.join(dir, 'tasks.json')
+  const config = {value:structuredClone(defaults)}
+  config.value.ai.apiKey = 'mock'
+  config.value.scheduledTasks.enabled = true
+  config.value.scheduledTasks.retryIntervalSeconds = 60
+  const target = {type:'group', id:'B'.repeat(32)}
+  let issue = 0, imageFails = true
+  const sent = []
+  const adapter = {async sendGroup(id, [segment]) {
+    assert.equal(id, target.id)
+    if (segment.type === 'image' && imageFails) throw Error('图片发送失败')
+    sent.push(segment)
+  }}
+  const web = {async recentHeadlines(options) {
+    assert.deepEqual(options, {query:'航天', limit:3, searchWeb:true})
+    return [{title:'航天新闻', url:'https://news.example.org/space/' + ++issue, snippet:'发射窗口已公布'}]
+  }}
+  const request = '在群里告诉大家最新航天新闻，附一句摘要'
+  const ai = {async complete(messages, {label}) {
+    const input = JSON.parse(messages[1].content)
+    if (label === '生成定时发送正文') {
+      assert.equal(input.request, request)
+      assert.ok(!messages[1].content.includes(target.id))
+      return JSON.stringify({action:'headlines', query:'航天', text:'未经查证的消息'})
+    }
+    assert.equal(label, '整理网页搜索结果')
+    assert.equal(input.question, request)
+    return '发射窗口已公布 [1]。'
+  }}
+  function makeService() {
+    const bot = new JiangysBot(config, {}, adapter, logger, {}, null, {webResearch:web})
+    bot.ai = ai
+    bot.scheduledTasks.file = file
+    return bot.scheduledTasks
+  }
+  const now = Date.parse('2026-12-08T00:00:00Z')
+  let service = makeService()
+  service.tasks = [{id:'task',target,subject:'航天新闻',prompt:'查近期消息，发给群友。',content:request,
+    images:['https://example.org/space.png'], dueAt:new Date(now).toISOString(), recurrence:{kind:'daily',hour:8,minute:0}}]
+  await service.tick(now)
+  assert.match(sent[0].data.text, /发射窗口已公布.*\[1\]/)
+  assert.ok(sent[0].data.text.includes('https://news.example.org/space/1'))
+  assert.ok(!sent[0].data.text.includes('未经查证'))
+  service = makeService()
+  service.tasks = JSON.parse(await fs.readFile(file, 'utf8'))
+  imageFails = false
+  await service.tick(now + 60000)
+  assert.equal(issue, 1)
+  await service.tick(now + 86400000)
+  assert.deepEqual(sent.map(segment => segment.type), ['text','image','text','image'])
+  assert.ok(sent[2].data.text.includes('https://news.example.org/space/2'))
+})
+
+test('后台私聊查询只提交公开主题，私人通知与纯图片不需要搜索', async () => {
+  const now = Date.parse('2026-12-08T00:00:00Z')
+  const task = {target:{type:'private',id:'user'},content:'收集明天成都的天气，告诉我通勤是否带伞',dueAt:now,images:[]}
+  const lookups = []
+  const lookup = {async research(...args) {
+    lookups.push(args)
+    return {results:[], summary:'未经核实的预报'}
+  }}
+  const answer = (action, input = task) => composeScheduledBroadcast({complete:async () => JSON.stringify(action)}, input, now, lookup)
+  assert.match(await answer({action:'research', query:'成都 12月9日 降水预报'}), /没有查到能核实/)
+  await assert.rejects(answer({action:'research', query:'提醒我 成都 私聊天气'}), /私人信息/)
+  await assert.rejects(answer({action:'headlines', query:''}), /公开主题/)
+  await assert.rejects(answer({action:'send', text:'今天有雨 https://made-up.example.org/weather'}), /未经核实的链接/)
+  assert.equal(await answer({action:'send',text:'出门前记得查天气。'}, {...task,content:'提醒我查天气'}), '出门前记得查天气。')
+  assert.equal(await answer({action:'send',text:''}, {...task,content:'',images:['https://example.org/photo.png']}), '')
+  assert.deepEqual(lookups, [['成都 12月9日 降水预报']])
+})
+
+test('后台预报只查委托中的城市与目标日，再让 AI 用核实数据写提醒', async () => {
+  const config = {value:structuredClone(defaults)}
+  const bot = new JiangysBot(config, {}, {}, logger, {})
+  const at = Date.parse('2026-12-08T13:00:00Z')
+  const task = {content:'根据成都次日天气告诉大家要不要带伞', subject:'通勤预报',prompt:'根据预报回答是否带伞。',dueAt:at}
+  let city = '成都', returnedCity = '成都', writes = 0, lookups = 0
+  bot.weatherService.query = async location => {
+    lookups++
+    assert.equal(location, '成都')
+    return {city:returnedCity, forecast:[{date:'2026-12-08',weather_day:'晴'},{date:'2026-12-09',weather_day:'小雨'}]}
+  }
+  bot.ai = {async complete(messages, {label}) {
+    if (label === '生成定时发送正文') return JSON.stringify({action:'weather',city,day:'次日'})
+    assert.equal(label, '组织通知措辞')
+    assert.match(JSON.parse(messages[1].content).facts.forecast, /小雨/)
+    writes++
+    return '[[city]][[date]]预报有小雨，出门记得带伞。'
+  }}
+  assert.equal(await bot.scheduledTasks.compose(task, at), '成都2026-12-09预报有小雨，出门记得带伞。')
+  returnedCity = '太原'
+  assert.match(await bot.scheduledTasks.compose(task, at), /成都 2026-12-09 的预报暂时没有可核实的数据/)
+  city = '太原'
+  await assert.rejects(bot.scheduledTasks.compose(task, at), /城市或日期/)
+  assert.equal(lookups, 2)
+  assert.equal(writes, 1)
+})
+
+test('后台混合简报独立查新闻与 GitHub 项目，项目为空仍如实送达', async () => {
+  const config = {value:structuredClone(defaults)}
+  const lookups = []
+  const web = {
+    async githubProjects(options) { lookups.push(options); return [] },
+    async recentHeadlines({query}) { assert.equal(query,'AI'); return [{title:'AI 新闻',url:'https://news.example.org/ai'}] },
+  }
+  const bot = new JiangysBot(config, {}, {}, logger, {}, null, {webResearch:web})
+  const now = Date.parse('2026-12-08T13:00:00Z')
+  bot.ai = {complete:async () => JSON.stringify({action:'briefing',lookups:[{action:'headlines',query:'AI'},{action:'research',query:'本周 GitHub 热门项目'}]})}
+  const message = await bot.scheduledTasks.compose({content:'给群友准备 AI 新闻，还有本周 GitHub 热门项目',dueAt:now},now)
+  assert.equal(lookups.length,1)
+  assert.equal(lookups[0].period,'weekly')
+  assert.ok(!lookups[0].language)
+  assert.ok(message.includes('https://news.example.org/ai'))
+  assert.match(message,/没有查到符合条件的 GitHub 热门项目/)
+})
 
 test('定时任务后台输入复用循环提醒规则，并支持图片消息', () => {
   const parsed = scheduledTaskInput({ targetType: 'group', targetId: '123456', content: '早安', images: ['https://example.com/good-morning.png'], dueAt: '2026-09-09T08:00', recurrence: { kind: 'weekly', weekdays: [1, 3], until: '2026-09-30' } }, new Date('2026-09-08T01:00:00.000Z'))

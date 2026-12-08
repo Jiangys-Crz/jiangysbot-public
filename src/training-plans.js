@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { groundedWeatherCity } from './weather.js'
 import { activityRuleFor, activityRulesFor, applicablePlanMoves, campusBusy, explicitActivityDays, minuteOf, moveSummary, originalPlanBlocks, overlaps, planActivityRows, remainingPlanBlocks, reminderPlanMoves, sameActivity, slotChoices, slotStillFree, staleActivity, topicPreviewScope, usesDatedPlan } from './activity-slots.js'
 import { calendarMatches, nextCalendarDate, normalizeCalendarRule } from './task-recurrence.js'
 import { prepareTaskRecord, taskInstructionFields } from './task-record.js'
@@ -47,7 +48,9 @@ export function trainingPlanInput(input) {
   const platform = String(input.platform || 'auto').trim().toLowerCase()
   if (!['codeforces', 'cf', 'codeforces-only', 'qoj', 'icpc', 'ccpc', 'auto'].includes(platform)) throw invalid('请选择 Codeforces、QOJ 或已有的赛事筛选。')
   const activityRule = ['training','general'].includes(mode) ? activityRuleFor(target) : null
+  const weatherCity = mode === 'general' && groundedWeatherCity(input.weatherCity, target)
   return {
+    ...(weatherCity && {weatherCity}),
     ...(mode==='general' && {datedPlan:usesDatedPlan({...input,mode,target,activityRule}),
       ...(input.planTopic && {planTopic:cleanText(input.planTopic,60)})}),
     ...(activityRule && {activityRule}), ...taskInstructionFields(input), time: slots[0].time, slots, mode, target,
@@ -763,7 +766,7 @@ export class TrainingPlanService {
     const previous = this.plans.get(key)
     if (!previous || (matches && !matches(previous))) throw Object.assign(new Error('这项定时任务已发生变化，请重新查看。'),{status:409})
     const sameTarget=input.target===previous.target
-    const previousFields=sameTarget && mode==='general' ? {datedPlan:previous.datedPlan,planTopic:previous.planTopic} : {}
+    const previousFields=sameTarget && mode==='general' ? {datedPlan:previous.datedPlan,planTopic:previous.planTopic,weatherCity:previous.weatherCity} : {}
     const candidate = trainingPlanInput({...taskInstructionFields(previous),...previousFields,...input,mode})
     const settings = trainingPlanInput(await prepareTaskRecord(candidate,previous,this.draftTask))
     if (pausedVpWeekdays !== undefined && mode !== 'training') throw invalid('只有周期训练计划可以按 VP 活动日暂停提醒。')
@@ -783,6 +786,7 @@ export class TrainingPlanService {
     const plan = indexTaskRecord({...previous,...settings,updatedAt:new Date(this.clock()).toISOString()})
     if (!settings.activityRule) delete plan.activityRule
     if (!settings.planTopic) delete plan.planTopic
+    if (!settings.weatherCity) delete plan.weatherCity
     if (sameSchedule) plan.slots = previous.slots
     if (paused != null) plan.paused = paused
     if (newVpDays !== undefined) plan.pausedVpWeekdays = newVpDays
@@ -850,6 +854,7 @@ export class TrainingPlanService {
     const previousUrls = new Set(linkedUrls(previous))
     const excludeUrls = (last?.urls || []).filter(url => !previousUrls.has(url))
     let sent = false
+    let stage = '编写任务提示词'
     try {
       if (this.draftTask && !plan.prompt) {
         const indexed = await prepareTaskRecord(plan,plan,this.draftTask,{hydrate:true})
@@ -862,6 +867,7 @@ export class TrainingPlanService {
         if (!saved) return
         plan = saved
       }
+      stage = '准备当日计划'
       const deliveryDate = shanghaiDate(new Date(clock()))
       const context = { slot: structuredClone(slot), date: deliveryDate, scheduledDate:date, targetDate, previous, excludeUrls }
       const fixed = usesDatedPlan(plan) || Boolean(this.movedText(key,targetDate))
@@ -881,6 +887,7 @@ export class TrainingPlanService {
         if (!text) throw new Error('当日计划已失效')
         if (!currentSlot(this.plans.get(key),plan,slot,date,this.activityMoves) || slotHandled(this.deliveries.get(key),date,stamp) || !this.canSend(plan.userId)) return
         if (shanghaiDate(new Date(clock())) !== deliveryDate) throw new Error('生成期间已跨日，重新核对送达日期。')
+        stage = '发送 QQ 私聊'
         await this.adapter.sendPrivate(plan.userId, fixed ? trainingMessageForDate(text,targetDate,deliveryDate) : text)
         sent = true
       })
@@ -913,7 +920,7 @@ export class TrainingPlanService {
       if (!currentSlot(current,plan,slot,date,this.activityMoves)) return
       this.retries.set(retryKey, { key, plan:current, slot, stamp, date, at: sent ? Infinity : clock() + seconds * 1000 })
       if (!sent) await this.commit(() => true)
-      this.logger.warn(TOPIC, sent ? '消息已发送，保存送达状态失败' : '生成或发送计划失败，将重试该时段')
+      this.logger.warn(TOPIC, sent ? '消息已发送，保存送达状态失败' : `${stage}失败，${seconds} 秒后重试 date=${date} time=${slot.time}`)
     }
   }
 

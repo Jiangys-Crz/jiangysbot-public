@@ -1,9 +1,35 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { executeReminderOccurrence, reviewTrainingOccurrence } from '../src/task-execution.js'
+import { draftTaskInstructions } from '../src/task-instructions.js'
+import { AIService } from '../src/ai.js'
 
 const facts = {content:'归还借来的投影仪',deliveryDate:'2026-12-06',scheduledDate:'2026-12-06'}
 const task = {userId:'owner-only-test', subject:'还投影仪', prompt:'用轻松的语气提醒本人把投影仪还回去。'}
+
+test('定时任务编写和复核快速取得最终答案，截断或空结果在当前时段重试', async t => {
+  const cfg = {baseUrl:'https://api.deepseek.com/v1',model:'deepseek-v4-flash',apiKey:'test',retryDelayMs:0,maxRetries:1}
+  const ai = new AIService({value:{ai:cfg}}, {}, {info(){},warn(){}})
+  const requests = []
+  const results = [
+    {finish_reason:'length',message:{content:'{"subject":"未写完'}},
+    {message:{content:JSON.stringify({subject:task.subject,prompt:task.prompt})}},
+    {message:{content:''}}, {message:{content:'send_saved_plan'}},
+    {message:{content:'正常回答'}}, {message:{content:'send_saved_plan'}},
+  ]
+  t.mock.method(globalThis,'fetch',async (_url,options)=>{
+    requests.push(JSON.parse(options.body))
+    return Response.json({choices:[results.shift()]})
+  })
+  const record=await draftTaskInstructions(ai,{content:'归还投影仪',mode:'reminder'})
+  assert.equal(record.prompt,task.prompt)
+  await reviewTrainingOccurrence(ai,record,{targetDate:'2026-12-08',previous:'下午还投影仪。'})
+  await ai.complete([{role:'user',content:'你好'}])
+  cfg.baseUrl='https://example.org/v1'
+  await reviewTrainingOccurrence(ai,record,{targetDate:'2026-12-08',previous:'下午还投影仪。'})
+  assert.deepEqual(requests.map(body=>body.thinking?.type),['disabled','disabled','disabled','disabled',undefined,undefined])
+  assert.deepEqual(requests.map(body=>body.response_format?.type),['json_object','json_object',undefined,undefined,undefined,undefined])
+})
 
 test('到点执行保存的主题和提示词，只有实际事项作为通知事实', async () => {
   const inputs = []

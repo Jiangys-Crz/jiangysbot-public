@@ -19,8 +19,12 @@ export function normalizeLegacyReminderContent(task) {
   const prefix = text.match(relativePrefix)
   if (!prefix) return text
   const [,word,weekday] = prefix
-  const rest = text.slice(prefix[0].length)
-  if (!rest.trim() || (!weekday && !dayTimeOrAction.test(rest))) return text
+  let rest = text.slice(prefix[0].length)
+  // An older parser removed the weekday but left its empty parentheses.
+  // Only unwrap that leading annotation; brackets inside the actual item belong to the user.
+  const emptyAnnotation = rest.match(/^\s*(?:（\s*）|\(\s*\))\s*/u)
+  if (emptyAnnotation) rest = rest.slice(emptyAnnotation[0].length)
+  if (!rest.trim() || (!emptyAnnotation && !weekday && !dayTimeOrAction.test(rest))) return text
   const scheduled = beijingDay(task.dueAt)
   const dates = task.recurrence || /^(?:当|第|次|翌)/u.test(word) ? [scheduled] :
     task.contentUpdatedAt ? [beijingDay(task.contentUpdatedAt)] : [beijingDay(task.createdAt),beijingDay(task.updatedAt)]

@@ -1,9 +1,13 @@
 import path from 'node:path'
 import { SendPacer } from './human-delay.js'
-import { DATA_DIR, isQQOpenId, readJson, shanghaiDateTime, writeJson } from './utils.js'
+import { DATA_DIR, isQQOpenId, readJson, shanghaiDate, shanghaiDateTime, writeJson } from './utils.js'
+import { userDate } from './reminder-time.js'
+import { groundedWeatherCity } from './weather.js'
 import { nextOccurrence, reminderUpdateFromInput } from './reminders.js'
 import { taskInstructionFields } from './task-record.js'
 import { indexTaskRecord } from './task-retrieval.js'
+import { guardPublicQuery } from './dynamic-planning.js'
+import { publicSourcesText } from './assistant-tasks.js'
 
 const MAX_IMAGES = 10
 const MAX_IMAGE_SOURCE_LENGTH = 2 * 1024 * 1024
@@ -49,17 +53,54 @@ export function scheduledTaskMessage(task) {
   return segments
 }
 
-export async function composeScheduledBroadcast(ai, task, now) {
+export async function composeScheduledBroadcast(ai, task, now, lookup) {
   const imageOnly = !task.content && task.images?.length > 0
   const result = await ai.complete([
-    {role:'system',content:'执行管理员保存的定时消息提示词。用简短自然的中文写给收件人，只输出可以直接发送的正文。保留原始事项中的专名、数字和链接。图片由程序发送；如果只要求发图，确认发送时返回 SEND_IMAGES。不猜测图片内容，不声称完成未执行的外部操作。'},
+    {role:'system',content:'现在执行管理员的定时消息。根据原始委托判断是谁做事、收件人需要得到什么。只返回一个 JSON 对象。' +
+      '普通通知、问候或提示收件人亲自办理事项，输出 {"action":"send","text":"给收件人的简短正文"}，保留事项、专名、数字和原有链接。只发图时 text 为空串。' +
+      '需要你给出外界事实时必须先检索，不能凭记忆直接发送。近期新闻热点输出 {"action":"headlines","query":"公开主题词"}，仅当委托明确要综合新闻时让 query 为空串并注明 generalNews:true。' +
+      '受托推荐 GitHub 当前热门项目时用 research，保留 GitHub、热榜时段和指定的语言。' +
+      '要同时收到不同来源的内容时，输出 {"action":"briefing","lookups":[{"action":"headlines","query":"新闻主题"},{"action":"research","query":"另一主题"}]}，每项仅包含自己需要的公开信息。' +
+      '查明确城市某一天的天气或依预报给出建议时输出 {"action":"weather","city":"原文地名","day":"原文中预报日期词或空串"}，日期默认本次通知当天。多地对比、气象资讯或一般公开资料、赛事、产品信息、官网公告和办事规定选 {"action":"research","query":"能查到该事实的公开关键词"}。问题本身就可能需要最新资料，无需要求对方说“搜”。' +
+      '检索词只含必要的公开实体、条件和日期，不发送私聊原话、用户标识、私人日程或凭据。不猜测附件内容。'},
     {role:'user',content:JSON.stringify({subject:task.subject,prompt:task.prompt,request:task.content,
       scheduledAt:shanghaiDateTime(task.dueAt),now:shanghaiDateTime(now),attachedImages:task.images?.length || 0})},
-  ], {label:'生成定时发送正文',maxTokens:1000,maxRetries:1,timeoutMs:30000})
-  if (typeof result !== 'string' || !result.trim() ||
-      (imageOnly && result.trim() !== 'SEND_IMAGES') || (!imageOnly && result.trim() === 'SEND_IMAGES'))
-    throw new Error('AI 尚未生成定时消息。')
-  return imageOnly ? '' : result.trim()
+  ], {label:'生成定时发送正文',directResult:true,jsonObject:true,maxTokens:1000,maxRetries:1,timeoutMs:30000})
+  const decision = JSON.parse(String(result).trim().replace(/^```(?:json)?\s*|\s*```$/gi,''))
+  if (decision?.action === 'send') {
+    if (typeof decision.text !== 'string' || imageOnly !== !decision.text.trim()) throw new Error('AI 尚未生成定时消息。')
+    const links = decision.text.match(/https?:\/\/[^\s<>"'，。！？）、]+/gi) || []
+    if (links.some(link => !task.content?.includes(link))) throw new Error('定时消息包含未经核实的链接。')
+    return decision.text.trim()
+  }
+  if (!imageOnly && decision?.action === 'weather') {
+    const city = groundedWeatherCity(decision.city, task.content)
+    const day = typeof decision.day === 'string' ? decision.day.trim() : null
+    if (!city || day === null || !task.content.includes(day)) throw new Error('尚未确认预报的城市或日期。')
+    guardPublicQuery(city)
+    const delivery = new Date(task.dueAt)
+    const dateText = (day || task.content).replace(/次日|第二天/gu,'明天').replace(/当天|当日/gu,'今天')
+    const targetDate = userDate(dateText, delivery)?.date || (!day && shanghaiDate(delivery))
+    if (!targetDate || !lookup?.weather) throw new Error('尚未确认预报的日期或天气服务。')
+    return lookup.weather(city, targetDate)
+  }
+  const topics = decision?.action === 'briefing' ? decision.lookups : [decision]
+  if (imageOnly || !Array.isArray(topics) || !topics.length || topics.length > 4) throw new Error('AI 没有给出有效的定时任务操作。')
+  const searches = topics.map(item => {
+    if (!['research','headlines'].includes(item?.action) || typeof item.query !== 'string') throw new Error('AI 没有给出有效的检索主题。')
+    const query = item.query.trim()
+    guardPublicQuery(query)
+    if (!query && !(item.action === 'headlines' && item.generalNews === true)) throw new Error('尚未确认要查询的公开主题。')
+    if (!lookup?.[item.action]) throw new Error('定时任务尚未配置网页检索。')
+    return {action:item.action, query}
+  })
+  const sections = await Promise.all(searches.map(async ({action, query}) => {
+    const single = searches.length === 1
+    const found = single ? await lookup[action](query) : await lookup[action](query, query)
+    const text = publicSourcesText(found, action === 'headlines' ? '暂时没有查到符合条件的近期新闻。' : '本次没有查到能核实这件事的公开资料。')
+    return single ? text : (query || '综合新闻') + '\n' + text
+  }))
+  return sections.join('\n\n')
 }
 
 export class ScheduledTaskService {

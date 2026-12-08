@@ -5,6 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { ReminderService, chineseNumber, nextOccurrence, parseAdminReminder, parseCalendarRule, parseReminder, reminderClock, reminderUpdateFromInput } from '../src/reminders.js'
 import { JiangysBot } from '../src/bot.js'
+import { composeNoticeText } from '../src/notice-text.js'
 
 const now = new Date('2026-08-29T04:00:00.000Z')
 
@@ -42,6 +43,23 @@ test('单次、循环及代建提醒将北京时间和真实事项交给生成�
   assert.ok(facts.every(input => !JSON.stringify(input).includes(owner)))
   assert.deepEqual(messages.map(item => item.text), ['差不多该动身去图书馆了。', '和小组的电话约好了，现在可以拨过去。'])
   assert.deepEqual(service.list().map(item => item.dueAt), ['2026-12-02T06:00:00.000Z'])
+})
+
+test('旧提醒在发送时校正空日期括号，模型说成明天时重写后才发出', async t => {
+  const dueAt='2026-12-08T02:00:00.000Z'
+  const content='明天（ ） 给DemoView加封面预览（双页）'
+  const drafts=['明天记得给DemoView加上双页封面预览。','今天记得给DemoView加上双页封面预览。']
+  const ai={complete:async()=>drafts.shift()}
+  const {service,messages,owner}=await dueService(t,{compose:facts=>{
+    assert.equal(facts.content,'12月8日（周二）给DemoView加封面预览（双页）')
+    return composeNoticeText(ai,{kind:'reminderDue',facts})
+  }})
+  const legacy={userId:owner,id:'legacy',dueAt,createdAt:'2026-12-07T13:51:00.000Z',content,
+    prepared:{dueAt,deliveryDate:'2026-12-08',text:'明天给DemoView加封面预览。'}}
+  service.tasks=[legacy]
+  await service.tick(Date.parse(dueAt))
+  assert.deepEqual(messages,[{user:owner,text:'今天记得给DemoView加上双页封面预览。'}])
+  assert.equal(legacy.content,content)
 })
 
 test('正在唤醒 AI 时取消、暂停、修改或撤销权限会阻止旧任务送达', async t => {

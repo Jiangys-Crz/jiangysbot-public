@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { publicPageUrl, readPublicPage } from './public-page.js'
+import { discoverGithubProjects } from './github-discovery.js'
 import { codeforcesPracticeDetails, mergeVpEntries, parseQojCatalog, qojOrigins, qojPracticeDetails, vpContestUrlKey, vpTitleMatcher } from './qoj-contests.js'
 export { sameVpContestTitle, vpContestUrlKey } from './qoj-contests.js'
 
@@ -263,7 +264,7 @@ async function searchPublicWeb(fetchImpl, query, max, readPage) {
   return rankPublicDocuments(query,[...unique.values()],max,readPage,narrowed=>publicWebFeed(fetchImpl,narrowed))
 }
 
-function chinaNewsItems(feed) {
+function datedFeedItems(feed) {
   if (!/<rss(?:\s[^>]*)?>/i.test(feed)) throw new Error('Invalid RSS')
   return Array.from(feed.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi), ([, item]) => ({
     title: rssField(item, 'title'), url: rssField(item, 'link').replace(/&amp;/g, '&'),
@@ -280,7 +281,7 @@ async function chinaNewsHeadlines(fetchImpl, query, max, now) {
   for (const feed of feeds) {
     let items
     try {
-      items = await requestData(fetchImpl, `${CHINA_NEWS_RSS}/${feed}.xml`, '中国新闻网', { Accept: 'application/rss+xml, application/xml, text/xml' }, chinaNewsItems)
+      items = await requestData(fetchImpl, `${CHINA_NEWS_RSS}/${feed}.xml`, '中国新闻网', { Accept: 'application/rss+xml, application/xml, text/xml' }, datedFeedItems)
       anyAvailable = true
     } catch {
       continue
@@ -296,6 +297,45 @@ async function chinaNewsHeadlines(fetchImpl, query, max, now) {
   }
   if (!anyAvailable) throw new Error('暂时无法读取中国新闻网的要闻。')
   return []
+}
+
+// Search snippets can be older than their crawl date. For a periodic briefing,
+// accept a web article only when its publisher provides a publication date.
+function articlePublication(html) {
+  for (const [tag] of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const fields = Object.fromEntries(Array.from(tag.matchAll(/\b(property|name|itemprop|content)\s*=\s*(["'])(.*?)\2/gi),
+      ([, key, , value]) => [key.toLowerCase(), value]))
+    if (!/^(?:article:published_time|datePublished|publishdate|pubdate)$/i.test(fields.property || fields.name || fields.itemprop || '')) continue
+    const date = Date.parse(fields.content)
+    if (Number.isFinite(date)) return new Date(date).toISOString()
+  }
+  for (const [, block] of html.matchAll(/<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const graph = JSON.parse(block)
+      for (const object of [graph].flat().flatMap(node => node?.['@graph'] || node)) {
+        if (![].concat(object?.['@type'] || []).some(type => /(?:Article|BlogPosting|ReportageNewsArticle)$/i.test(type))) continue
+        const date = Date.parse(object.datePublished)
+        if (Number.isFinite(date)) return new Date(date).toISOString()
+      }
+    } catch { /* An invalid metadata block does not invalidate the page. */ }
+  }
+  return ''
+}
+
+const aiTerms = /人工智能|大(?:语言)?模型|生成式\s*AI|\b(?:AI|OpenAI|ChatGPT|LLM|DeepSeek|Claude|Gemini|Grok)\b/i
+const aiTopic = /^(?:AI|人工智能|大模型|大语言模型|artificial intelligence)(?:方面的?|领域的?|行业的?|科技|最新|近期|新闻|要闻|热点|动态|资讯|消息|进展|\s)*$/i
+const aiFeeds = [
+  {name:'量子位', url:'https://www.qbitai.com/feed'},
+  {name:'Hugging Face', url:'https://huggingface.co/blog/feed.xml'},
+]
+
+async function aiPublisherNews(fetchImpl, publisher, max, now) {
+  const items = await requestData(fetchImpl, publisher.url, publisher.name,
+    {Accept:'application/rss+xml, application/xml, text/xml'}, datedFeedItems)
+  return normalizeSources(items, max, (item, result) => {
+    if (new URL(result.url).hostname !== new URL(publisher.url).hostname || !inHeadlineWindow(item.timestamp, now)) return null
+    return {...result, source:publisher.name, publishedAt:new Date(item.timestamp).toISOString()}
+  })
 }
 
 // These provincial editions have a public host or participating-university record of the on-site final.
@@ -389,6 +429,10 @@ export class WebResearchService {
     catch (error) { throw failure || error }
   }
 
+  githubProjects(options = {}) {
+    return discoverGithubProjects({...options, fetchImpl:this.fetch, now:this.now})
+  }
+
   async pageEvidence(url, query = '') {
     const page = await this.readPage(url)
     const clean = page.html.replace(/<(script|style|nav|footer|header|noscript|svg)\b[^>]*>[\s\S]*?<\/\1>/gi,' ')
@@ -402,10 +446,28 @@ export class WebResearchService {
       .sort((a,b)=>b.score-a.score || a.i-b.i).slice(0,12).sort((a,b)=>a.i-b.i)
     const excerpt = best.map(p=>p.line).join('\n').slice(0,3000)
     if (!excerpt || /^(?:just a moment|access denied|403 forbidden|安全验证|访问验证|验证码|人机验证)/i.test(title)) throw new Error('网页没有可读取的正文')
-    return {url:page.url,title:title || new URL(page.url).hostname,excerpt}
+    const publishedAt = articlePublication(page.html)
+    return {url:page.url,title:title || new URL(page.url).hostname,excerpt,...(publishedAt && {publishedAt})}
   }
 
-  async recentHeadlines({ query = '', limit } = {}) {
+  async datedWebHeadlines(query, max, now) {
+    const results = await this.search(query, {limit: RESULT_LIMIT})
+    const reads = await Promise.allSettled(results.map(async result => {
+      const page = await this.pageEvidence(result.url, query)
+      const url = publicPageUrl(page.url)
+      if (!url || !inHeadlineWindow(Date.parse(page.publishedAt), now)) return null
+      const row = {title:page.title, url, snippet:plainText(page.excerpt,240), excerpt:page.excerpt,
+        source:new URL(url).hostname, publishedAt:page.publishedAt}
+      const topic = query.replace(/(?:最新|近期|新闻|要闻|热点|资讯|消息)+$/g,'').trim() || query
+      const relevant = aiTopic.test(query) ? aiTerms.test(row.title) : rankWebResults(topic, [row], 1).length
+      return relevant ? row : null
+    }))
+    if (reads.length && reads.every(result => result.status === 'rejected')) throw new Error('暂时无法读取新闻原文。')
+    return reads.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : [])
+      .sort((a,b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt)).slice(0,max)
+  }
+
+  async recentHeadlines({ query = '', limit, searchWeb = false } = {}) {
     const text = String(query ?? '').trim()
     if (text.length > 300 || text.split(/\s+/).length > 50) throw new Error('新闻关键词太长，请缩短后再试。')
     const max = resultLimit(limit, RESULT_LIMIT)
@@ -424,14 +486,39 @@ export class WebResearchService {
         const data = await requestData(this.fetch, url, '新闻搜索', { 'X-Subscription-Token': key })
         const results = normalizeSources(data?.results, max, (item, result) => {
           const pageDate = Date.parse(item.page_age)
-          if (Number.isFinite(pageDate) && !inHeadlineWindow(pageDate, now)) return null
+          if ((searchWeb || Number.isFinite(pageDate)) && !inHeadlineWindow(pageDate, now)) return null
           const source = plainText(item.profile?.long_name || item.profile?.name, 60) || new URL(result.url).hostname
-          return { ...result, source }
+          return { ...result, source, ...(searchWeb && {publishedAt:new Date(pageDate).toISOString()}) }
         })
         if (results.length) return results
       } catch (error) {
         braveFailure = error
       }
+    }
+    if (searchWeb && text) {
+      const isAi = aiTopic.test(text)
+      const wires = chinaNewsHeadlines(this.fetch, text, max, now)
+      const lookups = [isAi ? wires.then(rows => rows.filter(row => aiTerms.test(row.title))) : wires,
+        this.datedWebHeadlines(text, max, now)]
+      if (isAi) lookups.push(...aiFeeds.map(publisher => aiPublisherNews(this.fetch,publisher,max,now)))
+      const settled = await Promise.allSettled(lookups)
+      if (settled.every(result => result.status === 'rejected')) throw braveFailure || new Error('新闻来源暂时无法访问。')
+      const seen = new Set()
+      const rows = settled.flatMap(result => result.status === 'fulfilled' ? result.value : [])
+        .sort((a,b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
+        .filter(row => {
+          if (seen.has(row.url) || seen.has(row.title)) return false
+          seen.add(row.url)
+          seen.add(row.title)
+          return true
+        })
+      const outlets = new Set()
+      const lead = rows.filter(row => {
+        if (now - Date.parse(row.publishedAt) > 36 * 60 * 60 * 1000 || outlets.has(row.source)) return false
+        outlets.add(row.source)
+        return true
+      })
+      return [...new Set([...lead, ...rows])].slice(0,max)
     }
     try {
       const results = await chinaNewsHeadlines(this.fetch, text, max, now)

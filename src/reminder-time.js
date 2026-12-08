@@ -21,6 +21,9 @@ const periodStart = /^(?:凌晨|早上|上午|中午|下午|傍晚|晚上|夜里
 export function sameTimeAnswer(text) {
   return sameTime.test(text) && !text.replace(timingEnd,'').trim()
 }
+export function reminderTimeAnswer(text) {
+  return /^(?:(?:就|那就|选|选在|是|改成|改在|请在|在|定在|定于|大概|大约|差不多)?[今明后大早晚深夜零周星期礼拜天日号年月午上下凌晨一二三四五六七八九十两点时分半刻钟个小时以后的第\d:.：/\s-]+)(?:吧|就好|就行|左右|的样子)?[。！!]?$/u.test(text.trim()) || sameTimeAnswer(text.trim())
+}
 // Identify the leading scheduling words only. The date and clock themselves are
 // validated below against the actual turn time and Beijing calendar.
 const leadingTokens = [
@@ -55,6 +58,15 @@ function leadingClause(text) {
         (text.slice(end-minutes.length).startsWith('一起') || /^\d+[A-Za-z]/u.test(text.slice(end-minutes.length)))) end -= minutes.length
     const tail = when.slice(end)
     if (!tail.match(namedDates) && !referencedDay.test(tail) && !cadence.test(tail)) when = when.slice(0,end)
+  }
+  // A date without a clock can run into the beginning of an item such as
+  // “明天3D打印” or “明天一起整理资料”. Keep the number or verb with the item.
+  if (!time && !cadence.test(when)) {
+    const lastDate = [...when.matchAll(namedDates)].at(-1)
+    if (lastDate) {
+      const end = lastDate.index + lastDate[0].length
+      if (/^\s*(?:\d+[A-Za-z]|一起|起床|开始)/u.test(text.slice(end)) && !when.startsWith('从')) when = when.slice(0,end)
+    }
   }
   const subject = text.slice(when.length).replace(/^[：:，,\s]+/u,'').trim()
   return {when,subject,explicitSubject:Boolean(reminderClock(when) || duration.test(when))}
@@ -198,7 +210,8 @@ export function resolveReminderWhen(turns, args, now = new Date(), reference) {
     timing.push(when)
     if (index === 0) {
       subject = clause.subject
-      explicitSubject = clause.explicitSubject
+      explicitSubject = clause.explicitSubject || (turns.length > 1 && /(?:提醒(?:一下)?我|喊我|叫我)/u.test(text) &&
+        turns.slice(1).every(reply => reminderTimeAnswer(reply.text)))
     }
     const at = new Date(turn.at ?? now)
     if (!Number.isFinite(at.getTime())) return {question:'你想在哪一天、几点收到提醒？'}

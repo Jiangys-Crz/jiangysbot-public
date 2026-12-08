@@ -22,7 +22,7 @@ export async function draftTaskInstructions(ai, {content, mode, items, previous,
   const raw = await ai.complete([
     {role:'system', content:instructions},
     {role:'user', content:JSON.stringify(facts)},
-  ], {label:'编写定时任务提示词', maxTokens:1600, temperature:0.2, timeoutMs:30000, maxRetries:1})
+  ], {label:'编写定时任务提示词', directResult:true, jsonObject:true, maxTokens:2400, temperature:0.2, timeoutMs:30000, maxRetries:2})
   const json = String(raw).trim().replace(/^\x60\x60\x60(?:json)?\s*/i,'').replace(/\s*\x60\x60\x60$/,'')
   try {
     const fields = taskInstructionFields(JSON.parse(json))

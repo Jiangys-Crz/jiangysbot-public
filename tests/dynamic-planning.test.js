@@ -181,6 +181,22 @@ test('同类别多个计划在查询和修改时只选中被点名的一项', as
   assert.doesNotMatch(result.target,/图论/)
 })
 
+test('订阅需要用户给出的钟点和匹配的目标，补充时刻也能只修改点名的新闻',async()=>{
+  const existing=[
+    {mode:'headlines',target:'天文新闻',taskId:'astronomy',slots:[{time:'07:00',dayOffset:0}]},
+    {mode:'headlines',target:'科技新闻',taskId:'science',slots:[{time:'08:00',dayOffset:0}]},
+  ]
+  const answer={action:'save',revise:true,mode:'headlines',cadence:'daily',taskEvidence:'天文新闻',
+    slots:[{time:'20:00',evidence:'八点',dayOffset:0}]}
+  const edit=await interpretPlan(model([answer]),'晚上八点',{pending:{text:'把天文新闻推迟'},currentPlans:existing})
+  assert.equal(edit.taskId,'astronomy');assert.doesNotMatch(edit.target,/科技新闻/)
+  const mismatch=await interpretPlan(model([answer]),'把天文新闻改到晚上八点',{currentPlans:[existing[1]]})
+  assert.equal(mismatch.action,'clarify')
+  const badClock=await interpretPlan(model([{...answer,slots:[{time:'08:00',evidence:'八点',dayOffset:0}]}]),
+    '每天晚上八点给我推送天文新闻')
+  assert.equal(badClock.action,'clarify')
+})
+
 test('两次触发独立判断目标日期，从已核实场次或题目中选择并提供真实链接', async () => {
   const contest = {title: 'ICPC Asia Regional', family:'ICPC', url: 'https://codeforces.com/gym/123456', virtualUrl: 'https://codeforces.com/gym/123456/virtual', durationSeconds: 18000}
   const problem = {title: 'Grid Walk', url: 'https://codeforces.com/problemset/problem/1000/A', rating: 1500}
@@ -606,4 +622,43 @@ test('非训练委托查比赛资料可回答已参加的场次，参赛记录�
     return [item]
   }},{mode:'general',target:'给我查下那场比赛的资料'},{targetDate:'2026-12-02',vpHistory:[item]})
   assert.ok(out.includes(item.url))
+})
+
+test('同一资讯订阅再次执行时重新搜索，缺少已核实报道时说明检索结果', async () => {
+  const serviceCalls = []
+  const web = {async recentHeadlines(args) {
+    serviceCalls.push(args)
+    return serviceCalls.length === 1 ? [{title:'新模型发布',url:'https://science.example.org/model'}] : []
+  }}
+  const plan = {mode:'headlines',target:'每天推送三条人工智能新闻'}
+  const lookup = {tools:[{type:'headlines',query:'人工智能'}]}
+  const first = await generateDailyPlan(model([lookup,{message:'研究团队发布了新模型。[1]',sources:[1]}]),web,plan)
+  const next = await generateDailyPlan(model([lookup]),web,plan,{previous:first})
+  assert.match(first,/science\.example\.org/)
+  assert.match(next,/这次没查到/)
+  assert.doesNotMatch(next,/新模型|https:/)
+  assert.deepEqual(serviceCalls,[1,2].map(()=>({query:'人工智能',limit:4,searchWeb:true})))
+})
+
+test('定时简报由 AI 分别选择 GitHub 榜单与新闻，交付两个主题的原始链接',async () => {
+  const lookup={tools:[{type:'github',period:'weekly',language:'Python'},{type:'headlines',query:'人工智能'}]}
+  const calls=[]
+  const web={
+    githubProjects:async options=>{
+      calls.push(options)
+      return [{title:'example/inspector',url:'https://github.com/example/inspector',source:'GitHub Trending 周榜',snippet:'用于分析日志，本周新增 80 stars'}]
+    },
+    recentHeadlines:async options=>{
+      calls.push(options)
+      return [{title:'模型公开评测发布',url:'https://news.example.org/report',snippet:'已发布模型公开评测。'}]
+    },
+  }
+  const plan={mode:'headlines',target:'每周五给我 GitHub 热门 Python 项目和 AI 新闻'}
+  const reply=await generateDailyPlan(model([lookup,{message:'inspector 能分析日志 [1]。这周也发布了一项模型公开评测 [2]。',sources:[1,2]}]),web,plan)
+  assert.equal(calls[0].period,'weekly')
+  assert.equal(calls[0].language,'Python')
+  assert.deepEqual(calls[1],{query:'人工智能',limit:4,searchWeb:true})
+  assert.match(reply,/github\.com\/example\/inspector/)
+  assert.match(reply,/news\.example\.org\/report/)
+  await assert.rejects(generateDailyPlan(model([lookup,{message:'有新评测。[2]',sources:[2]}]),web,plan),/缺少本次委托所查的来源/)
 })

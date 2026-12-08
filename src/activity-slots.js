@@ -1,3 +1,4 @@
+import { isWeatherReportTask } from './weather.js'
 import {createHash} from 'node:crypto'
 import {calendarMatches, shiftCalendarDate} from './task-recurrence.js'
 import {shanghaiDate, shanghaiTime} from './utils.js'
@@ -31,6 +32,7 @@ export const overlaps = (a,b)=>a.date===b.date && a.start<b.end && a.end>b.start
 export function usesDatedPlan(plan) {
   if (!plan?.mode || plan.mode==='training') return true
   if (plan.mode!=='general') return false
+  if (isWeatherReportTask(plan.target)) return false
   if (typeof plan.datedPlan==='boolean') return plan.datedPlan
   const target=String(plan.target || '')
   if (/天气|气温|热点|新闻|资讯|汇率|最新|搜索|课表|有什么课|什么课/.test(target) &&

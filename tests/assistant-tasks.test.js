@@ -274,6 +274,45 @@ test('按主题取新闻，联网检索遵守服务设置，资料摘要保留�
   await assert.rejects(collectWebInformation(config,{},web,'资料'), /尚未开启/)
 })
 
+test('自然对话分别取得 GitHub 热门项目和专题新闻，仓库用法仍查普通网页', async () => {
+  const {bot, config, send, messages} = fixture([])
+  config.value.ai.apiKey = 'mock'
+  let calls
+  const topics = [], news = [], pages = []
+  const repo = {title:'sample/tools',url:'https://github.com/sample/tools',snippet:'开源开发工具',method:'trending',sourceUrl:'https://github.com/trending?since=daily'}
+  bot.webResearch = {
+    async githubProjects(options) { topics.push(options); return [repo] },
+    async recentHeadlines({query}) { news.push(query); return [{title:'AI 报道',url:'https://news.example.org/ai',snippet:'新一期报道'}] },
+    async search(query) { pages.push(query); return [{title:'使用文档',url:'https://docs.example.org/guide',snippet:'安装办法'}] },
+  }
+  bot.ai.complete = async (messages, options) => {
+    if (options.tools) return calls
+    const input = JSON.parse(messages[1].content)
+    if (options.label === '判断是否补充联网检索') return '{"sources":[1]}'
+    assert.equal(options.label, '整理网页搜索结果')
+    return input.sources[0].snippet + ' [1]'
+  }
+  calls = [toolCall('headlines', {args:''})]
+  await send('GitHub热门')
+  assert.equal(topics[0].period, 'daily')
+  assert.ok(!topics[0].language)
+  assert.ok(messages.at(-1).includes(repo.url))
+  assert.ok(messages.at(-1).includes(repo.sourceUrl))
+  calls = [toolCall('headlines', {args:'AI 新闻'}),toolCall('research', {args:'本周 GitHub 热门 Python 项目'})]
+  await send('想看 AI 新闻，还有本周 GitHub 热门 Python 项目')
+  assert.equal(topics.length, 2)
+  assert.equal(topics.at(-1).period, 'weekly')
+  assert.equal(topics.at(-1).language, 'python')
+  assert.deepEqual(news, ['AI 新闻'])
+  assert.ok(messages.at(-2).includes('https://news.example.org/ai'))
+  assert.ok(messages.at(-1).includes(repo.url))
+  calls = [toolCall('research', {args:'GitHub sample/tools 安装'})]
+  await send('GitHub 上的 sample/tools 怎么安装？')
+  assert.equal(topics.length, 2)
+  assert.equal(pages.length, 1)
+  assert.ok(messages.at(-1).includes('https://docs.example.org/guide'))
+})
+
 test('Agent 根据缺少的事实自行换词补查，读原文后按实际给用户的来源重新编号', async () => {
   const config = {value:structuredClone(defaults)}
   config.value.ai.apiKey = 'test'

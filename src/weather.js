@@ -37,6 +37,20 @@ export function detectWeatherQuery(text) {
   return { city: extractCity(value), dayOffset, rangeDays, original: value }
 }
 
+// Weather reports are live lookups. A workout that uses the weather remains a
+// dated activity whose booked time should survive a later weather change.
+export function isWeatherReportTask(text) {
+  const value = String(text || '')
+  return /天气|气温|降雨预报|降水预报|气象预警/u.test(value) &&
+    !/课表|考试|考研|复习|(?:学习|训练|运动|项目)计划|新闻|热点|文献|编写|开发|部署|接口|(?:安排|规划|制定|调整).{0,18}(?:跑步|散步|健身|运动|训练|出游|行程|活动|学习|自习)/u.test(value)
+}
+
+export function groundedWeatherCity(city, request) {
+  const name = typeof city === 'string' ? city.trim() : ''
+  return name && name.length <= 60 && String(request || '').includes(name) &&
+    !/^(?:本地|当地|所在地|默认(?:城市)?|我[这那]边|我所在的城市|今天|明天|每天|天气)$/u.test(name) ? name : ''
+}
+
 const INDEX_NAMES = {
   clothing: '穿衣', umbrella: '雨伞', exercise: '运动', travel: '出行', fishing: '钓鱼',
   car_wash: '洗车', drying: '晾晒', sunscreen: '防晒', uv: '紫外线', allergy: '过敏',
@@ -46,8 +60,21 @@ const INDEX_NAMES = {
 function value(value, suffix = '') { return value === undefined || value === null || value === '' ? '—' : `${value}${suffix}` }
 
 function weatherText(day) {
-  const condition = day.weather_day === day.weather_night || !day.weather_night ? day.weather_day : `${day.weather_day}转${day.weather_night}`
+  const condition = [...new Set([day.weather_day,day.weather_night].filter(Boolean))].join('转')
   return `${day.date} ${day.week || ''} ${condition || '—'} ${value(day.temp_min, '℃')}～${value(day.temp_max, '℃')} 降水概率${value(day.pop, '%')} ${day.wind_dir_day || ''}${day.wind_scale_day || ''}`.replace(/\s+/g, ' ').trim()
+}
+
+export function scheduledForecast(data, city, date) {
+  // Some providers silently return a default city for an invalid search.
+  const normalize = s => String(s || '').trim().toLowerCase().replace(/[\s、,，/]+/gu, '')
+  const [province, town, district] = [data?.province, data?.city, data?.district].map(normalize)
+  const names = [[town], [district], [province,town], [town,district], [province,town,district]]
+  const matches = names.some(parts => parts.every(Boolean) && (
+    parts.join('') === normalize(city) || parts.map(s => s.replace(/[省市区县]$/u,'')).join('') === normalize(city)))
+  const day = Array.isArray(data?.forecast) && data.forecast.find(item => item?.date === date)
+  const hasForecast = day && [day.weather_day,day.weather_night,day.temp_min,day.temp_max,day.pop].some(v => v != null && v !== '' && v !== '—')
+  if (!matches || !hasForecast) return {city, date, available:false}
+  return {city, date, available:true, forecast:weatherText(day)}
 }
 
 function selectIndices(indices, question) {

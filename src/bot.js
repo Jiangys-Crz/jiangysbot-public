@@ -6,18 +6,18 @@ import { CourseService, detectCourseQuery } from './courses.js'
 import { CourseChangeDialog, isCourseworkRetime, looksLikeCourseNotice } from './course-change-dialog.js'
 import { courseNoticeImage, isNoticeImageCaption } from './course-notice-image.js'
 import { CONFIRMED_REMINDER_AGE, ReminderService, chineseNumber, parseAdminReminder, parseReminder, recurrenceLabel } from './reminders.js'
-import { groundedReminderQuestion, referencedReminderWhen, resolveReminderWhen, sameTimeAnswer } from './reminder-time.js'
+import { groundedReminderQuestion, referencedReminderWhen, resolveReminderWhen, reminderTimeAnswer } from './reminder-time.js'
 import { ScheduleReminderService } from './schedule-reminders.js'
 import { ScheduledTaskService, composeScheduledBroadcast } from './scheduled-tasks.js'
 import { SendPacer, humanDelayOptions, segmentDelayMs } from './human-delay.js'
 import { createWeeklyScheduleImage, mondayOf } from './schedule-image.js'
-import { WeatherService, detectWeatherQuery } from './weather.js'
+import { WeatherService, detectWeatherQuery, scheduledForecast } from './weather.js'
 import { WeatherReminderService } from './weather-reminders.js'
 import { MemeStore, isMemeRequest, memeEmoji, stripMemeActions } from './memes.js'
 import { imageSources, visualSegments } from './message-images.js'
 import { namesBotDirectly, quotedMessageId, unclearSecondPerson } from './group-chat.js'
 import { DATA_DIR, atTargets, extractQQ, isAt, isQQOpenId, plainMessage, shanghaiDate, shanghaiDateTime, shanghaiTime, sleep, textToList } from './utils.js'
-import { assistantError, collectRecentHeadlines, collectWebInformation, groundedWebQuery, vpDifficulty } from './assistant-tasks.js'
+import { assistantError, collectRecentHeadlines, collectWebInformation, groundedWebQuery, publicSourcesText, vpDifficulty } from './assistant-tasks.js'
 
 import { chooseConversationTools, composeToolReply, describeSlots, standaloneSocialTurn } from './conversation-tools.js'
 import { generateDailyPlan, interpretPlan, vpConstraints } from './dynamic-planning.js'
@@ -258,7 +258,18 @@ export class JiangysBot {
     this.scheduleReminders = new ScheduleReminderService(config, onebot, logger, courseStore, {composeNotice})
     this.scheduledTasks = new ScheduledTaskService(config, onebot, logger, {
       draftTask: input => draftTaskInstructions(this.ai, input),
-      compose: (task, now) => composeScheduledBroadcast(this.ai, task, now),
+      compose: (task, now) => composeScheduledBroadcast(this.ai, task, now, {
+        research: (query, question = task.content) => this.searchInformation(query, {limit:3, question}),
+        headlines: (query, question = task.content) => collectRecentHeadlines(this.config, this.ai, this.webResearch, query, {searchWeb:true, question}),
+        weather: async (city, targetDate) => {
+          if (!this.config.value.weather.enabled) throw new Error('天气查询未启用。')
+          const data = await this.weatherService.query(city)
+          const forecast = scheduledForecast(data, city, targetDate)
+          if (!forecast.available) return `${city} ${targetDate} 的预报暂时没有可核实的数据。`
+          return composeNoticeText(this.ai, {kind:'weather', now:shanghaiDateTime(now),
+            facts:{city,targetDate,forecast:forecast.forecast}, instruction:{subject:task.subject,prompt:task.prompt}})
+        },
+      }),
     })
     this.weatherService = new WeatherService(config, logger)
     this.weatherReminders = new WeatherReminderService(config, onebot, logger, store, this.weatherService, {composeNotice}); this.memes = new MemeStore()
@@ -1070,6 +1081,7 @@ export class JiangysBot {
       const followup = takeReminderDeliveryFollowup(this,event,text)
       if (followup || isReminderDeliveryQuestion(text)) return explainReminderDelivery(this,event,followup || text,text)
     }
+    if (authorizedPrivate && await this.taskDialog.answerCancellation(event,text)) return true
     const socialTurn = !event.taskOnly && !event.imageDescription && !event.visuals?.length && standaloneSocialTurn(text)
     // “好的” can answer an outstanding planning question. A standalone thank-you
     // or acknowledgement of delivery does not authorize another action.
@@ -1091,7 +1103,7 @@ export class JiangysBot {
       reminderQuestion = null
     }
     const turn = {text, at:event.receivedAt || Date.now()}
-    const onlyTime = /^(?:(?:就|那就|选|选在|是|改成|改在|请在|在|定在|定于|大概|大约|差不多)?[今明后大早晚深夜零周星期礼拜天日号年月午上下凌晨一二三四五六七八九十两点时分半刻钟个小时以后的第\d:.：/\s-]+)(?:吧|就好|就行|左右|的样子)?[。！!]?$/u.test(text.trim()) || sameTimeAnswer(text.trim())
+    const onlyTime = reminderTimeAnswer(text)
     const answeringReminderTime = canManage && reminderQuestion?.topic === 'remind' && onlyTime
     const referenceText = answeringReminderTime ? [reminderQuestion.text,text].join('\n') : text
     const lastConfirmedReminder = canManage ? this.recentReminderTime(event,turn.at,referenceText) : undefined
@@ -1167,7 +1179,8 @@ export class JiangysBot {
         const previous = this.followUpTopic(event)
         const prior = previous?.kind === 'research' ? previous : null
         const query = name === 'headlines' && !call.args ? '' : groundedWebQuery(call.args,text,prior?.query)
-        await this.handleAssistantCommand({...event,searchQuestion:text,searchSource:prior?.sources?.[call.sourceIndex-1]}, name, query)
+        const multipleSearches = calls.filter(item => ['research','headlines'].includes(item.name)).length > 1
+        await this.handleAssistantCommand({...event,searchQuestion:multipleSearches ? query : text,searchSource:prior?.sources?.[call.sourceIndex-1]}, name, query)
         continue
       }
       const args = ['remind','remindedit'].includes(name) ? call.args.replace(/(20\d{2}[-/.]\d{1,2}[-/.]\d{1,2})\s*[（(]?\s*(?:周|星期)[一二三四五六日天]\s*[）)]?\s*/g,'$1 ') : call.args
@@ -1329,11 +1342,7 @@ export class JiangysBot {
         const location = String(city || (await this.store.getUser(userId)).location || '').trim().slice(0, 60)
         if (!location) throw new Error('尚未设置城市')
         const data = await this.weatherService.query(location)
-        const date = context.date || shanghaiDate()
-        const dayOffset = dateDaySpan(date, targetDate)
-        if (dayOffset !== 0 && !data.forecast?.some(item => item.date === targetDate)) return {date: targetDate, city: location, forecast: '缺少该日期的预报'}
-        const report = this.weatherService.buildReply(data, {city: location, dayOffset, rangeDays: 1, original: plan.target}, new Date(date + 'T12:00:00+08:00'))
-        return {date: targetDate, city: location, forecast: report.facts}
+        return scheduledForecast(data, location, targetDate)
       },
     }
     const preferences = this.store.users?.[userId]?.assistantPreferences || {}
@@ -1371,7 +1380,8 @@ export class JiangysBot {
     const referent=turns.findLast(t=>referencedReminderWhen(t.text))
     const confirmedTime=referent && this.recentReminderTime(event,referent.at,referent.text)
     const request = followup ? pending.once : await interpretPlan(this.ai, text, {recent, pending, currentPlans, now,
-      verifyReminderTime:true, turns, confirmedTime, vpPreference: this.store.users?.[userId]?.assistantPreferences?.vp})
+      verifyReminderTime:true, turns, confirmedTime, hasWeatherLocation:Boolean(this.store.users?.[userId]?.location?.trim()),
+      vpPreference: this.store.users?.[userId]?.assistantPreferences?.vp})
     if (pending && this.trainingQuestions.get(userId) !== pending) return true
     if (!request) return false
     if (request.action === 'clarify') {
@@ -1467,15 +1477,8 @@ export class JiangysBot {
     }
     return true
   }
-  async replyPublicSources(event, { results, summary }, empty) {
-    if (!results.length) { await this.reply(event, empty, false); return }
-    const sections = summary ? [summary] : []
-    for (const [index, entry] of results.entries()) {
-      const source = [entry.source, entry.publishedAt && shanghaiDate(new Date(entry.publishedAt))].filter(Boolean).join(' · ')
-      const lines = [`[${index + 1}] ${entry.title}`, source, !summary && entry.snippet, entry.url].filter(Boolean)
-      sections.push(lines.join('\n'))
-    }
-    await this.reply(event,sections.join('\n\n'),false,false)
+  async replyPublicSources(event, found, empty) {
+    await this.reply(event, publicSourcesText(found, empty), false, found.results.length ? false : undefined)
   }
   async handleAssistantCommand(event, command, args) {
     const publicSearch = command === 'research' || command === 'headlines'
@@ -1495,7 +1498,7 @@ export class JiangysBot {
         await this.reply(event, this.config.value.bot.privateNoPermissionText, false)
       } else if (publicSearch) {
         const found = command === 'research' ? await this.searchInformation(args, {limit:3,question:event.searchQuestion,sourceUrl:event.searchSource?.url,previousSource:event.searchSource}) :
-          await collectRecentHeadlines(this.config,this.ai,this.webResearch,args)
+          await collectRecentHeadlines(this.config,this.ai,this.webResearch,args,{question:event.searchQuestion})
         if (found.results.length) this.rememberTopic(event,{kind:'research',query:found.query,sources:found.results.map(({title,url,snippet})=>({title,url,snippet}))})
         await this.replyPublicSources(event, found, command === 'headlines' ? '暂时没有找到符合条件的近期新闻。' : '没有搜到符合条件的公开网页。')
       } else if (command === 'vp') {

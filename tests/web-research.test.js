@@ -501,3 +501,28 @@ test('CF-only prioritizes a documented review resource, preserves explicit prefe
   assert.deepEqual((await service.discoverContests('',{...opts,excludeTitles:['2024ICPC南京']})).map(x=>x.url),[rows[1].url])
   assert.equal((await service.discoverContests('',{...opts,preferredUrls:[rows[1].url]}))[0].url,rows[1].url)
 })
+
+test('定时专题新闻从公开网页核对发布日期并附发布者原文', async () => {
+  const service = new WebResearchService({value:{}}, {
+    env:{}, now:()=>DECEMBER, fetchImpl:async()=>rssResponse([]),
+    readPage:async url => {
+      const date = url.endsWith('/old') ? '2025-01-01' : '2026-12-01T04:00:00Z'
+      const title = url.endsWith('/second') ? '天文台发布观测指南' : '天文台开放报名'
+      const metadata = url.endsWith('/unknown') ? '<meta property="article:modified_time" content="'+date+'">' :
+        url.endsWith('/second') ? '<script type="application/ld+json">'+JSON.stringify({'@graph':[{'@type':'NewsArticle',datePublished:date}]})+'</script>' :
+        '<meta content="'+date+'" property="article:published_time">'
+      return {url,html:'<title>'+title+'</title>'+metadata+'<article><p>本周天文台开放报名，可查看观测安排。</p></article>'}
+    },
+  })
+  const reads = []
+  service.search = async query => {
+    reads.push(query)
+    return ['one.org/latest','two.org/second','three.org/old','four.org/unknown','five.org/reprint'].map(path=>({url:'https://'+path}))
+  }
+  const rows = await service.recentHeadlines({query:'天文台',searchWeb:true})
+  assert.deepEqual(reads,['天文台'])
+  assert.deepEqual(rows.map(row=>row.source),['one.org','two.org'],'不同媒体的原文都可入选，同名转载合并')
+  assert.equal(rows[0].publishedAt,'2026-12-01T04:00:00.000Z')
+  assert.match(rows[0].excerpt,/开放报名/)
+  assert.ok(!rows.some(row=>/old|unknown/.test(row.url)))
+})
