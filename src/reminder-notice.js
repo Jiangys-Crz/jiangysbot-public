@@ -12,16 +12,9 @@ export function briefReminderTime(value, now = Date.now(), {includeWeekday = fal
   return (relativeLabel || calendar)+' '+clock.time
 }
 
-// Time-sensitive notifications can still be delivered using the source facts
-// when the optional language provider is unavailable.
-export async function renderReminderNotice(compose, notice, logger) {
-  if (!compose) return notice.fallback
-  try {
-    const text = await compose(notice)
-    if (typeof text === 'string' && text.trim() && !/\[CQ:/i.test(text)) return text.trim()
-  } catch {
-    // The delivery services track transport failures separately.
-  }
-  logger.warn('JiangysBot/Notice', `AI 文案不可用，使用已核实的提醒内容 kind=${notice.kind}`)
-  return notice.fallback
+export async function renderReminderNotice(compose, notice) {
+  if (!compose) throw new Error('到期任务缺少 AI 服务。')
+  const text = await compose(notice)
+  if (typeof text !== 'string' || !text.trim() || /\[CQ:|<think>|\[\[/i.test(text)) throw new Error('AI 尚未生成有效的提醒正文。')
+  return text.trim()
 }

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { describeSlots } from './conversation-tools.js'
 import { nextOccurrence, recurrenceLabel } from './reminders.js'
+import { normalizeCalendarRule } from './task-recurrence.js'
 import { shanghaiDate, shanghaiDateTime, shanghaiTime } from './utils.js'
 
 const WEEK = [1,2,3,4,5,6,7]
@@ -13,13 +14,17 @@ export const personalPlanId = plan => 'plan:' + plan.mode + (plan.taskId ? ':' +
 
 function reminderRow(task) {
   const {id,content,dueAt,recurrence,job,createdAt,updatedAt} = task
-  return {id:'reminder:' + id,kind:'reminder',mode:job?.mode || 'reminder',title:content,content:job?.target || content,
+  return {id:'reminder:' + id,kind:'reminder',mode:job?.mode || 'reminder',title:task.subject || job?.planTopic || content,content:job?.target || content,
+    ...(job?.datedPlan && {datedPlan:true,planTopic:job.planTopic}),
+    subject:task.subject,prompt:task.prompt,taskEmbedding:task.taskEmbedding,
     dueAt:task.paused ? null : dueAt,scheduledAt:dueAt,paused:Boolean(task.paused),recurrence:recurrence || null,
     schedule:recurrence ? recurrenceLabel(recurrence) : shanghaiDateTime(dueAt),
-    version:version([task.userId,id,content,dueAt,recurrence,job,createdAt,updatedAt,task.paused])}
+    version:version([task.userId,id,content,dueAt,recurrence,job,createdAt,updatedAt,task.paused,task.subject,task.prompt])}
 }
 function planRow(plan, dueAt) {
-  return {id:personalPlanId(plan),kind:'plan',mode:plan.mode,title:plan.planText || plan.target,content:plan.target,
+  return {id:personalPlanId(plan),kind:'plan',mode:plan.mode,title:plan.subject || plan.planTopic || plan.planText || plan.target,content:plan.target,
+    ...(plan.mode === 'general' && {datedPlan:plan.datedPlan,planTopic:plan.planTopic}),
+    subject:plan.subject,prompt:plan.prompt,taskEmbedding:plan.taskEmbedding,
     ...(plan.mode === 'training' && {pausedVpWeekdays:[...(plan.pausedVpWeekdays || [])]}),
     dueAt,paused:Boolean(plan.paused),slots:structuredClone(plan.slots || [{time:plan.time,dayOffset:0}]),schedule:describeSlots(plan),version:version(plan)}
 }
@@ -40,7 +45,7 @@ function readDays(days) {
 }
 function checkedPatch(patch) {
   if (!patch || !['time','content','dueAt','weekdays','shiftMinutes','jobMode','paused','pausedVpWeekdays','removeSlot','cadence'].some(k=>Object.hasOwn(patch,k))) throw invalid('想修改任务的哪部分？')
-  if (patch.cadence && !['once','daily','weekly'].includes(patch.cadence)) throw invalid('请说明单次、每天或每周哪些天执行。')
+  if (patch.cadence && patch.cadence !== 'once') normalizeCalendarRule({...patch,kind:patch.cadence})
   if (patch.removeSlot && !patch.slotWeekday && !patch.slotTime) throw invalid('请指定要移除哪个时段。')
   if (patch.paused != null && typeof patch.paused !== 'boolean') throw invalid('请说明要暂停还是恢复任务。')
   if (patch.time != null && !CLOCK.test(patch.time)) throw invalid('请提供准确的北京时间，例如 08:30。')
@@ -62,27 +67,36 @@ function shiftClock(time, shift) {
   return {time:[Math.floor(minutes/60),minutes%60].map(n=>String(n).padStart(2,'0')).join(':'),day}
 }
 function newSlots(slots, patch) {
+  const weekDaysOf = slot => slot.kind === 'workdays' ? [1,2,3,4,5] :
+    ['monthly','dates'].includes(slot.kind) ? [] : slot.weekdays || WEEK
   const selected = slots.filter(s => (!patch.slotTime || patch.slotTime === s.time) &&
-    (!patch.slotWeekday || (s.weekdays || WEEK).includes(patch.slotWeekday)))
+    (!patch.slotWeekday || weekDaysOf(s).includes(patch.slotWeekday)))
   if (!selected.length || (selected.length > 1 && !patch.applyAll)) throw invalid('这项任务有多个或不匹配的时段，请指定原来的星期和时刻，或说明调整全部时段。')
   const result = [], moved = []
   for (const slot of slots) {
     if (!selected.includes(slot)) { result.push(slot); continue }
-    const oldDays = slot.weekdays || WEEK
+    const oldDays = weekDaysOf(slot)
     let days = oldDays
     if (patch.slotWeekday) {
       const keep = oldDays.filter(d=>d!==patch.slotWeekday)
-      if (keep.length) result.push({...slot,weekdays:keep})
+      if (keep.length) result.push({time:slot.time,dayOffset:slot.dayOffset,weekdays:keep})
       days = [patch.slotWeekday]
     }
     if (patch.removeSlot) continue
     const shifted = shiftClock(slot.time, patch.shiftMinutes || 0)
     const dayOffset = slot.dayOffset - shifted.day
     if (![0,1].includes(dayOffset)) throw invalid('调整会改变计划对应的日期，请明确新的执行日期和时刻。')
-    const newDays = patch.weekdays ? readDays(patch.weekdays) : days.map(d=>(d-1+(shifted.day%7)+7)%7+1)
     const changed = {time:patch.time || shifted.time,dayOffset}
-    if (newDays.length < 7) changed.weekdays = newDays.sort((a,b)=>a-b)
-    moved.push([{...slot,weekdays:days},changed])
+    const original = normalizeCalendarRule(slot)
+    let rule = original
+    if (patch.cadence || patch.weekdays) rule = normalizeCalendarRule({...patch,kind:patch.cadence || 'weekly'})
+    else if (patch.slotWeekday || shifted.day) {
+      if (!days.length) throw invalid('调整会跨过原定日期，请直接指定新的执行日期和时刻。')
+      rule = {kind:'weekly',weekdays:days.map(d=>(d-1+(shifted.day%7)+7)%7+1).sort((a,b)=>a-b)}
+    }
+    if (rule.kind === 'weekly') changed.weekdays = rule.weekdays
+    else if (rule.kind !== 'daily') Object.assign(changed,rule)
+    moved.push([patch.slotWeekday ? {time:slot.time,dayOffset:slot.dayOffset,weekdays:days} : slot,changed])
     result.push(changed)
   }
   if (!result.length) throw invalid('这是最后一个执行时段，请明确是否取消整项定时任务。')
@@ -90,6 +104,10 @@ function newSlots(slots, patch) {
   const combined = new Map()
   for (const slot of result) {
     const key = slot.time + '/' + slot.dayOffset
+    if (slot.kind && !['weekly','daily'].includes(slot.kind)) {
+      combined.set(key+'/'+JSON.stringify(normalizeCalendarRule(slot)),slot)
+      continue
+    }
     if (!combined.has(key)) combined.set(key,{...slot,weekdays:[]})
     const saved = combined.get(key)
     saved.weekdays = [...new Set([...saved.weekdays,...(slot.weekdays || WEEK)])].sort((a,b)=>a-b)
@@ -107,16 +125,14 @@ function updatedReminder(task, patch, now) {
   } else if (cadence) {
     if (patch.dueAt) throw invalid('循环任务请指定固定的星期和时刻。')
     const old = shanghaiTime(dueAt)
-    const weekdays = patch.weekdays || recurrence?.weekdays
-    if (cadence === 'weekly' && !weekdays?.length) throw invalid('每周哪些天执行这项任务？')
-    recurrence = {kind:cadence,hour:recurrence?.hour ?? old.hour,minute:recurrence?.minute ?? old.minute,until:recurrence?.until || null,
-      ...(cadence === 'weekly' ? {weekdays:readDays(weekdays)} : {}),...(recurrence?.dayOffset ? {dayOffset:1} : {})}
+    const rule = normalizeCalendarRule({...patch,kind:cadence})
+    recurrence = {...rule,hour:recurrence?.hour ?? old.hour,minute:recurrence?.minute ?? old.minute,until:recurrence?.until || null}
   }
   if (patch.slotTime && patch.slotTime !== shanghaiDateTime(dueAt).slice(-5)) throw invalid('指定的原时刻与这项任务不一致。')
   if (patch.removeSlot) {
-    if (!recurrence || !patch.slotWeekday || !['daily','weekly'].includes(recurrence.kind))
+    if (!recurrence || !patch.slotWeekday || !['daily','weekly','workdays'].includes(recurrence.kind))
       throw invalid('请说明要从每周的哪些执行日中移除哪一天，或明确取消整项定时任务。')
-    const days = recurrence.kind === 'daily' ? WEEK : recurrence.weekdays
+    const days = recurrence.kind === 'daily' ? WEEK : recurrence.kind === 'workdays' ? [1,2,3,4,5] : recurrence.weekdays
     if (!days.includes(patch.slotWeekday)) throw invalid('这个时段没有安排在所说的星期。')
     const keep = days.filter(d=>d!==patch.slotWeekday)
     if (!keep.length) throw invalid('这是最后一个执行时段，请明确是否取消整项定时任务。')
@@ -131,14 +147,16 @@ function updatedReminder(task, patch, now) {
       const shifted = shiftClock(time,patch.shiftMinutes || 0)
       const [hour,minute] = (patch.time || shifted.time).split(':').map(Number)
       Object.assign(recurrence,{hour,minute})
-      if (patch.weekdays && cadence !== 'daily') {
+      if (patch.weekdays && !cadence) {
         recurrence = {kind:'weekly',hour:recurrence.hour,minute:recurrence.minute,weekdays:readDays(patch.weekdays),until:recurrence.until}
       } else if (shifted.day) {
         const carry = (recurrence.dayOffset || 0) + shifted.day
-        if (recurrence.kind === 'weekly') {
-          recurrence.weekdays = readDays(recurrence.weekdays.map(d=>(d-1+carry%7+7)%7+1))
+        if (recurrence.kind === 'weekly' || recurrence.kind==='workdays') {
+          const days = recurrence.kind === 'workdays' ? [1,2,3,4,5] : recurrence.weekdays
+          recurrence.kind = 'weekly'
+          recurrence.weekdays = readDays(days.map(d=>(d-1+carry%7+7)%7+1))
           delete recurrence.dayOffset
-        } else if (recurrence.kind === 'monthly') {
+        } else if (['monthly','dates'].includes(recurrence.kind)) {
           if (![0,1].includes(carry)) throw invalid('该时长跨越月循环日，请重新指定执行日期。')
           recurrence.dayOffset = carry
         } else delete recurrence.dayOffset
@@ -192,7 +210,13 @@ export class PersonalTaskService {
       if (times.length) matches.push({row, times})
     }
     return matches.sort((a,b) => a.times[0] - b.times[0] || a.row.id.localeCompare(b.row.id))
-      .map(({row,times}) => ({...row, displaySchedule:times.map(shanghaiDateTime).join('、')}))
+      .map(({row,times}) => ({...row, displaySchedule:times.map(time=>{
+        const when=shanghaiDateTime(time)
+        if (row.kind!=='plan') return when
+        const clock=shanghaiTime(new Date(time)).time
+        const slots=row.slots.filter(slot=>slot.time===clock)
+        return slots.length && slots.every(slot=>slot.dayOffset===1) ? when+'（次日计划）' : when
+      }).join('、')}))
   }
 
   addPlan(userId,input) { return this.trainingPlans.start(userId,input,{append:true}) }
@@ -228,7 +252,7 @@ export class PersonalTaskService {
     const edit = {...plan}
     let moved
     if (patch.time || patch.shiftMinutes || patch.weekdays || patch.removeSlot || patch.cadence) {
-      const change = newSlots(plan.slots,patch.cadence === 'daily' ? {...patch,weekdays:WEEK} : patch)
+      const change = newSlots(plan.slots,patch)
       edit.slots = change.slots
       moved = change.moved
     }

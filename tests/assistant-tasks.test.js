@@ -36,6 +36,23 @@ function fixture(route, interpretation) {
   return { send, saved, messages, slashCommands, seen, config, bot }
 }
 
+test('私聊泛问考试时使用待考范围，明确的全部、历史和日期仍然可查',async()=>{
+  const f=fixture([toolCall('exam',{args:'全部'})])
+  await f.send('我的考试信息')
+  await f.send('学校给我排了哪几门考试来着？')
+  await f.send('我的全部考试')
+  await f.send('查看历史考试')
+  assert.deepEqual(f.slashCommands,['/exam 待考','/exam 待考','/exam 全部','/exam 历史'])
+  const dated=fixture([toolCall('exam',{args:'2026-12-01'})])
+  await dated.send('2026年12月1日有什么考试')
+  assert.deepEqual(dated.slashCommands,['/exam 2026-12-01'])
+  const year = new Intl.DateTimeFormat('en',{year:'numeric',timeZone:'Asia/Shanghai'}).format(new Date())
+  await f.send('查一下12月1日的全部考试')
+  await f.send('12月8日有历史考试吗？')
+  await f.send('12月1日至3日的全部考试')
+  assert.deepEqual(f.slashCommands.slice(-3),['/exam '+year+'-12-01','/exam '+year+'-12-08','/exam '+year+'-12-01至'+year+'-12-03'])
+})
+
 test('已有 VP 时，“暂定”只确认暂停意愿，短答只作用于刚确认的任务', async () => {
   const {bot, messages} = fixture([toolCall('conversation')])
   const row = {id:'plan:training',kind:'plan',mode:'training',content:'周一、三 VP，其余日刷题',version:'1'}
@@ -169,6 +186,25 @@ test('工具回复采用模型整理，并且只带回工具核实的链接', as
   assert.equal(summarized, '可以尝试成都区域赛。\n' + source)
   const invented = await composeToolReply({complete:async()=>'假链接 https://fake.example/foo'}, '找一场 VP', original)
   assert.equal(invented, original[0])
+})
+
+test('规划正在等确认时，收到只是应答，好的可以承接上一问',async()=>{
+  const question='你想让我先排报告大纲吗？'
+  const route=[toolCall('plan')]
+  const interpretation={action:'clarify',question}
+  const {bot,send,seen}=fixture(route,interpretation)
+  bot.chat=async()=>{}
+  const previews=[]
+  bot.trainingPlans.resolvePlan=async plan=>{previews.push(plan.target);return '先写报告大纲。'}
+  await send('帮我规划一下课程报告')
+  const count=seen.length
+  await send('收到，谢谢')
+  assert.equal(seen.length,count)
+  assert.equal(bot.trainingQuestions.get(userId).question,question)
+  route[0]=toolCall('plan',{continuation:true})
+  Object.assign(interpretation,{action:'preview',mode:'general'})
+  await send('好的')
+  assert.deepEqual(previews,['帮我规划一下课程报告\n好的'])
 })
 
 test('规划追问把实际问句交给路由和解释器，承接短答，新计划独立处理', async () => {
@@ -364,8 +400,10 @@ test('官方 QQ 普通问候和困惑回到聊天，带实际要求仍调用工�
   choice='plan' // Even an over-eager router cannot schedule an isolated greeting.
   await send('下午好')
   await send('什么？')
+  await send('好的')
+  await send('收到，谢谢')
   assert.deepEqual(model,[])
-  assert.deepEqual(chat,[['下午好','greeting'],['什么？','reaction']])
+  assert.deepEqual(chat,[['下午好','greeting'],['什么？','reaction'],['好的','acknowledgement'],['收到，谢谢','acknowledgement']])
   await send('我今天刚吃完饭，心情好多了')
   assert.deepEqual(model,['自然对话工具选择','理解自主计划'])
   assert.equal(chat.at(-1)[0],'我今天刚吃完饭，心情好多了')

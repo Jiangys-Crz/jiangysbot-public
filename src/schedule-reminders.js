@@ -14,7 +14,7 @@ function timeAt(date, time) {
 }
 
 export function examTimes(item) {
-  const match = String(item.exam_time || '').match(/^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})\s*[~～-]\s*(\d{1,2}:\d{2})/)
+  const match = String(item.exam_time || '').match(/^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})\s*[-~～–—至到]\s*(\d{1,2}:\d{2})/)
   return match ? { date: match[1], start: match[2], end: match[3] } : null
 }
 
@@ -46,7 +46,8 @@ function courseId(item) { return String(item.course_unique_id || `${item.course_
 function examId(item) { return String(item.id || `${item.course_name}|${item.exam_time}`) }
 
 function courseFacts(item) {
-  return { name: item.course_name, date: item.date, start: item.start_time, end: item.end_time, room: item.room_name, teacher: item.teacher_name, sourceDate: item.sourceDate }
+  return { name: item.course_name, date: item.date, start: item.start_time, end: item.end_time, room: item.room_name, teacher: item.teacher_name, sourceDate: item.sourceDate,
+    ...(item.occurrenceChanged && {singleOccurrenceChanged:true}) }
 }
 
 export class ScheduleReminderService {
@@ -75,15 +76,21 @@ export class ScheduleReminderService {
   }
   async save() { await writeJson(this.file, { delivered: this.delivered }) }
   isDelivered(key) { return Boolean(this.delivered[key]) }
-  async deliverNotice(prefix, notice) {
+  async deliverNotice(prefix, notice, stillCurrent = () => true) {
     const recipients = this.recipients().filter(userId => !this.isDelivered(prefix + ':' + userId))
     if (!recipients.length) return
-    const message = await renderReminderNotice(this.composeNotice, notice, this.logger)
+    let message
+    try {
+      message = await renderReminderNotice(this.composeNotice, notice)
+    } catch (error) {
+      this.logger.warn('JiangysBot/ScheduleReminder', `compose status=retry kind=${notice.kind} error=${error.message}`)
+      return
+    }
     for (const userId of recipients) {
       const key = prefix + ':' + userId
       try {
         await this.pacer.run(async () => {
-          if (!this.config.value.courses.reminderEnabled || this.onebot.canSendActive === false || !this.recipients().includes(userId)) return
+          if (!this.config.value.courses.reminderEnabled || this.onebot.canSendActive === false || !this.recipients().includes(userId) || !stillCurrent()) return
           await this.onebot.sendPrivate(userId, message)
           this.delivered[key] = new Date().toISOString()
           await this.save()
@@ -95,22 +102,30 @@ export class ScheduleReminderService {
   async notify(item, kind, offset, startAt, now) {
     if (now < startAt.getTime() - offset || now >= startAt.getTime()) return
     const course = kind === 'course'
-    const eventId = course ? courseId(item) : examId(item)
+    let eventId = course ? courseId(item) : examId(item)
+    if (course && item.originalSlot && (item.date !== item.originalSlot.date || item.start_time !== item.originalSlot.start)) {
+      // Previously delivered reminders follow the old clock even when the calendar UID is unchanged.
+      eventId += '@' + item.date + 'T' + item.start_time
+    }
     const facts = course ? courseFacts(item) : { name: item.course_name, ...examTimes(item), room: item.room, building: item.building, campus: item.campus, seat: item.seat_number }
     facts.minutesUntilStart = Math.ceil((startAt.getTime() - now) / 60000)
-    let label = `距离开考约 ${facts.minutesUntilStart} 分钟`
-    if (facts.minutesUntilStart === 1440) label = '考试将在一天后开始'
-    if (facts.minutesUntilStart === 60) label = '考试将在一小时后开始'
-    const fallback = course ? formatCourseReminder(item, facts.minutesUntilStart === 15 ? '距离上课十五分钟' : `距离上课约 ${facts.minutesUntilStart} 分钟`) : formatExamReminder(item, label)
-    await this.deliverNotice(`${kind}:${eventId}:${offset}`, { kind, facts, fallback, now: shanghaiDateTime(now) })
+    const stillCurrent = () => !course || this.courseStore.all().courses.some(row => courseId(row) === courseId(item)
+      && row.date === item.date && row.start_time === item.start_time && row.end_time === item.end_time
+      && row.room_name === item.room_name && row.teacher_name === item.teacher_name)
+    await this.deliverNotice(`${kind}:${eventId}:${offset}`, { kind, facts, now: shanghaiDateTime(now) }, stillCurrent)
   }
   async notifyTomorrowCourses(now) {
     const today = shanghaiDate(new Date(now)); const tonight = timeAt(today, '20:00'); const midnight = timeAt(shanghaiDate(new Date(now + 24 * 60 * 60 * 1000)), '00:00')
     if (!tonight || !midnight || now < tonight.getTime() || now >= midnight.getTime()) return
     const tomorrow = shanghaiDate(new Date(now + 24 * 60 * 60 * 1000)); const data = this.courseStore.all(); const courses = data.courses.filter((item) => item.date === tomorrow)
     const adjustment = data.adjustments?.find((item) => item.date === tomorrow)
-    const message = formatTomorrowCoursesReminder(tomorrow, courses) + (adjustment ? `\n\n调休：${tomorrow} 上 ${adjustment.sourceDate} 的课。` : '')
-    await this.deliverNotice(`tomorrow-courses:${tomorrow}`, { kind: 'tomorrowCourses', facts: { date: tomorrow, courses: courses.map(courseFacts), sourceDate: adjustment?.sourceDate }, fallback: message, now: shanghaiDateTime(now) })
+    const changeVersion = () => this.courseStore.occurrenceChangesForDate?.(tomorrow) || ''
+    const version = changeVersion()
+    const dayKey = 'tomorrow-courses:' + tomorrow
+    const prefix = dayKey + (version ? ':' + version : '')
+    const revised = version && Object.keys(this.delivered).some(key => key.startsWith(dayKey+':') && !key.startsWith(prefix+':'))
+    const facts = {date:tomorrow, courses:courses.map(courseFacts), sourceDate:adjustment?.sourceDate, ...(revised && {revisedSummary:true})}
+    await this.deliverNotice(prefix, {kind:'tomorrowCourses', facts, now:shanghaiDateTime(now)}, () => version === changeVersion())
   }
   cleanup(now) {
     const cutoff = now - 48 * 60 * 60 * 1000
@@ -125,9 +140,7 @@ export class ScheduleReminderService {
     for (const adjustment of data.adjustments || []) {
       if (adjustment.date < today) continue
       const courses = data.courses.filter((item) => item.date === adjustment.date)
-      const details = formatTomorrowCoursesReminder(adjustment.date, courses).replace('📚 明日课程提醒', '📚 调休课表通知').replaceAll('明日', '当日')
-      const message = `${details}\n\n调休安排：${adjustment.date} 上 ${adjustment.sourceDate} 的课。`
-      await this.deliverNotice(`adjustment:${adjustment.id}`, { kind: 'adjustment', facts: { date: adjustment.date, sourceDate: adjustment.sourceDate, courses: courses.map(courseFacts) }, fallback: message, now: shanghaiDateTime(now) })
+      await this.deliverNotice(`adjustment:${adjustment.id}`, { kind: 'adjustment', facts: { date: adjustment.date, sourceDate: adjustment.sourceDate, courses: courses.map(courseFacts) }, now: shanghaiDateTime(now) })
     }
   }
   async tick(now = Date.now()) {

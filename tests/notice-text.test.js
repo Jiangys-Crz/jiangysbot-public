@@ -96,7 +96,7 @@ test('普通提醒确认要点明事项，不能只报时间再让本人确认',
   assert.equal(ai.calls.length,2)
 })
 
-test('到点校验日期和星期，拒绝把周四待办推到明天；连续两次错日仍能当日提醒',async()=>{
+test('到点校验日期和星期，拒绝把周四待办推到明天；连续两次错日留给调度器重试',async()=>{
   const facts={content:'更改图书目录搜索书目，改为书名+书号搜索',scheduledDate:'2026-12-03',deliveryDate:'2026-12-03'}
   const correct='现在可以把图书目录的书目搜索改成按书名和书号查询了。'
   for (const wrong of ['明天周四是时候改图书目录的搜索了。','明天改图书目录的搜索。','今天（星期五）去改图书目录搜索。','12月30日再改图书目录搜索。']) {
@@ -105,9 +105,7 @@ test('到点校验日期和星期，拒绝把周四待办推到明天；连续�
     assert.equal(ai.calls.length,2)
   }
   const ai = replies('明天改图书目录搜索。','后天改图书目录搜索。')
-  const text = await composeNoticeText(ai,{kind:'reminderDue',facts})
-  assert.match(text,/图书目录.*书名\+书号/u)
-  assert.doesNotMatch(text,/明天|后天/u)
+  await assert.rejects(composeNoticeText(ai,{kind:'reminderDue',facts}),/核对日期/)
 })
 
 test('提前提醒允许确实在次日的活动，活动日、周几相互匹配，保留活动钟点',async()=>{

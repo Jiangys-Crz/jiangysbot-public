@@ -1,0 +1,40 @@
+ObjC.import('Foundation')
+ObjC.import('Vision')
+ObjC.import('ImageIO')
+
+// Apple Vision uses a bottom-left origin; return normalized top-left coordinates.
+function run() {
+  const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
+  const source = $.CGImageSourceCreateWithData(data, null)
+  const properties = ObjC.deepUnwrap($.CGImageSourceCopyPropertiesAtIndex(source, 0, null))
+  const orientation = Number(properties.Orientation) || 1
+  const handler = $.VNImageRequestHandler.alloc.initWithDataOrientationOptions(data, orientation, $({}))
+  const request = $.VNRecognizeTextRequest.alloc.init
+  request.recognitionLevel = 0 // VNRequestTextRecognitionLevelAccurate
+  request.recognitionLanguages = $(['zh-Hans', 'en-US'])
+  request.usesLanguageCorrection = false
+  if (!handler.performRequestsError($([request]), Ref())) throw Error('无法读取课表图片')
+  const lines = []
+  const results = request.results
+  for (let index = 0; index < results.count; index++) {
+    const observation = results.objectAtIndex(index)
+    const best = observation.topCandidates(1).firstObject
+    const box = observation.boundingBox
+    const text = ObjC.unwrap(best.string)
+    const line = {text:text,x:box.origin.x,y:1-box.origin.y-box.size.height,w:box.size.width,h:box.size.height}
+    // Vision can read neighboring rooms as one line. Retain geometry of the
+    // glyphs on long lines so they can be assigned to the correct weekdays.
+    if (line.w > 0.12 && text.length <= 300) {
+      const glyphs = []
+      for (let offset = 0; offset < text.length;) {
+        const length = text.codePointAt(offset) > 65535 ? 2 : 1
+        const glyph = best.boundingBoxForRangeError($.NSMakeRange(offset,length),Ref())
+        if (glyph && !glyph.isNil()) glyphs.push([offset,glyph.boundingBox.origin.x])
+        offset += length
+      }
+      if (glyphs.length) line.glyphs = glyphs
+    }
+    lines.push(line)
+  }
+  return JSON.stringify(lines)
+}

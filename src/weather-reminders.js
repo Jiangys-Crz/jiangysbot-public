@@ -45,9 +45,8 @@ export class WeatherReminderService {
           const notice = {
             kind: 'weather', now: current.text,
             facts: { city, targetDate, forecast: reply.facts, low: forecast.temp_min, high: forecast.temp_max },
-            fallback: `🌤 ${evening ? '明日' : '今日'}天气提醒（${targetDate}）\n${reply.fallback}`,
           }
-          const message = await renderReminderNotice(this.composeNotice, notice, this.logger)
+          const message = await renderReminderNotice(this.composeNotice, notice)
           const sent = await this.pacer.run(async () => {
             const latest = this.config.value.weather
             if (!latest.enabled || !latest.remindersEnabled || this.config.value.bot?.enabled === false || this.onebot.canSendActive === false ||

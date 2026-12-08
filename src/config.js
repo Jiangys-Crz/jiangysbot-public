@@ -216,6 +216,9 @@ export function applyDeploymentDefaults(config, saved = {}, env = process.env) {
 }
 
 export function qqCredentials(config, env = process.env) {
+  if (config.qq?.credentialSource === 'paired' && config.qq.appId && config.qq.appSecret) {
+    return {appId:config.qq.appId, appSecret:config.qq.appSecret}
+  }
   return {
     appId: env.JIANGYSBOT_QQ_APP_ID?.trim() || config.qq?.appId || '',
     appSecret: env.JIANGYSBOT_QQ_APP_SECRET?.trim() || config.qq?.appSecret || '',
@@ -223,7 +226,12 @@ export function qqCredentials(config, env = process.env) {
 }
 
 export class ConfigManager {
-  constructor() { this.value = structuredClone(defaults); this.listeners = new Set() }
+  constructor() {
+    this.value = structuredClone(defaults)
+    this.listeners = new Set()
+    this.writes = Promise.resolve()
+    this.qqRevision = 0
+  }
   async load() {
     const saved = await readJson(CONFIG_FILE, {})
     // 旧版默认允许一条长回复；首次升级切换为 1～3 句的短消息。
@@ -231,7 +239,7 @@ export class ConfigManager {
     this.value = validateFeatures(migrateRandomReplies(applyDeploymentDefaults(deepMerge(defaults, saved), saved)))
     this.value.favorability.visible = false; delete this.value.server.adminToken; delete this.value.courses.baseUrl; delete this.value.courses.timeoutMs; await this.save(); return this.value
   }
-  async save() { await writeJson(CONFIG_FILE, this.value) }
+  async save(value = this.value) { await writeJson(CONFIG_FILE, value) }
   publicValue() {
     const copy = structuredClone(this.value)
     delete copy.napcat
@@ -246,12 +254,27 @@ export class ConfigManager {
     }
     return copy
   }
-  async update(patch) {
+  update(patch) {
+    return this.enqueueUpdate(() => this.applyUpdate(patch))
+  }
+  bindQQ({appId, appSecret}, expectedRevision) {
+    return this.enqueueUpdate(() => {
+      if (expectedRevision !== this.qqRevision) throw Object.assign(new Error('QQ 连接设置已更改，请重新扫码。'), {status:409})
+      return this.applyUpdate({qq:{appId,appSecret}}, true)
+    })
+  }
+  enqueueUpdate(write) {
+    const result = this.writes.then(write)
+    this.writes = result.catch(() => {})
+    return result
+  }
+  async applyUpdate(patch, paired = false) {
     const clean = structuredClone(patch || {})
     delete clean.napcat
+    if (clean.qq) delete clean.qq.credentialSource
     if (typeof clean.qq?.appSecret === 'string' && !clean.qq.appSecret.trim()) delete clean.qq.appSecret
     const envAppId = process.env.JIANGYSBOT_QQ_APP_ID?.trim()
-    if (envAppId && clean.qq?.appId === envAppId) delete clean.qq.appId
+    if (!paired && this.value.qq.credentialSource !== 'paired' && envAppId && clean.qq?.appId === envAppId) delete clean.qq.appId
     for (const pathParts of SECRET_PATHS) {
       let target = clean
       for (const part of pathParts.slice(0, -1)) { if (!target?.[part]) { target = null; break } target = target[part] }
@@ -260,8 +283,13 @@ export class ConfigManager {
     }
     if (clean.courses) { delete clean.courses.baseUrl; delete clean.courses.timeoutMs }
     if (clean.favorability) clean.favorability.visible = false
-    this.value = validateFeatures(migrateRandomReplies(deepMerge(this.value, clean)))
-    await this.save()
+    if (paired) clean.qq.credentialSource = 'paired'
+    const before = qqCredentials(this.value)
+    const value = validateFeatures(migrateRandomReplies(deepMerge(this.value, clean)))
+    await this.save(value)
+    this.value = value
+    const after = qqCredentials(value)
+    if (before.appId !== after.appId || before.appSecret !== after.appSecret) this.qqRevision++
     for (const listener of this.listeners) await listener(this.value)
     return this.publicValue()
   }

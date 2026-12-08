@@ -361,3 +361,24 @@ test('批量补资料遵守群资料接口频率限制，未知目标不会触�
   assert.equal(reads,30)
   await qq.flushTargets()
 })
+
+test('扫码校验先使用候选凭据访问腾讯网关，不占用当前机器人连接',async()=>{
+  const requests=[]
+  const client=new QQBotClient({value:{}},logger,{
+    fetchImpl:async(address,options)=>{
+      requests.push({address,auth:options.headers.Authorization,body:options.body})
+      return Response.json(address.endsWith('/gateway') ? {url:'wss://gateway.qq.com/connect'} : {access_token:'candidate-token',expires_in:3600})
+    },
+    openSocket:()=>assert.fail('验证阶段不应开启连接'),
+  })
+  const active={appId:'10001',appSecret:'old-test'}
+  client.connection=active
+  await client.verifyCredentials({appId:'10002',appSecret:'scan-test'})
+  assert.equal(JSON.parse(requests[0].body).appId,'10002')
+  assert.equal(requests[1].auth,'QQBot candidate-token')
+  assert.equal(client.connection,active)
+  assert.equal(active.token,undefined)
+  client.fetch=async()=>Response.json({code:10004,message:'sensitive sample'})
+  await assert.rejects(client.verifyCredentials({appId:'10002',appSecret:'scan-test'}),e=>e.status===502 && !/sensitive|scan-test/.test(e.message))
+  assert.equal(client.connection,active)
+})

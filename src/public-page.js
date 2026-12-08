@@ -37,13 +37,50 @@ function publicLookup(hostname, options, callback) {
   })
 }
 
-function getPage(url,signal) {
+function getPage(url,signal,accept='text/html,application/xhtml+xml,text/plain') {
   return new Promise((resolve,reject)=>{
     const transport = url.protocol === 'https:' ? https : http
     const req = transport.get(url,{agent:false,lookup:publicLookup,signal,
-      headers:{Accept:'text/html,application/xhtml+xml,text/plain', 'Accept-Encoding':'identity','User-Agent':'JiangysBot/2.2 (public search preview)'}},resolve)
+      headers:{Accept:accept, 'Accept-Encoding':'identity','User-Agent':'JiangysBot/2.2 (public search preview)'}},resolve)
     req.once('error',reject)
   })
+}
+
+// Downloads for local OCR use the same DNS and redirect checks as web previews.
+const IMAGE_BYTE_LIMIT = 5 * 1024 * 1024
+
+export async function readPublicImage(source, maxBytes = IMAGE_BYTE_LIMIT, request=getPage) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('图片大小限制无效')
+  const limit = Math.min(maxBytes, IMAGE_BYTE_LIMIT)
+  const signal=AbortSignal.timeout(12000)
+  let address=source
+  for (let i=0;i<4;i++) {
+    const safe=publicPageUrl(address)
+    if (!safe) throw new Error('图片地址不可读取')
+    const res=await request(new URL(safe),signal,'image/png,image/jpeg,image/webp')
+    try {
+      if ([301,302,303,307,308].includes(res.statusCode) && res.headers.location) {
+        address=new URL(res.headers.location,safe).href
+        continue
+      }
+      if (res.statusCode!==200 || Number(res.headers['content-length'])>limit) throw new Error('图片不可读取或超过大小限制')
+      const chunks=[]
+      let size=0
+      for await (const chunk of res) {
+        const part = Buffer.from(chunk)
+        size += part.length
+        if (size>limit) throw new Error('图片超过大小限制')
+        chunks.push(part)
+      }
+      const bytes=Buffer.concat(chunks)
+      const type=bytes.length>=24 && bytes.subarray(0,8).toString('hex')==='89504e470d0a1a0a' && bytes.toString('ascii',12,16)==='IHDR'?'png':
+        bytes.length>=4 && bytes.subarray(0,3).toString('hex')==='ffd8ff'?'jpeg':
+        bytes.length>=16 && bytes.toString('ascii',0,4)==='RIFF' && bytes.toString('ascii',8,12)==='WEBP'?'webp':''
+      if (!type) throw new Error('请转发 PNG、JPEG 或 WebP 截图')
+      return 'data:image/'+type+';base64,'+bytes.toString('base64')
+    } finally {res.destroy()}
+  }
+  throw new Error('图片跳转过多')
 }
 
 export async function readPublicPage(input,{request=getPage, maxBytes=768*1024} = {}) {

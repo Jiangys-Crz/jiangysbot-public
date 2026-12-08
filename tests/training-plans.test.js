@@ -520,3 +520,34 @@ test('有完整 VP、缩短备选、赛后分段和次日通知时只显示核�
   const compact=await compactSavedTraining({complete:()=>assert.fail('已经精简的计划不需再编辑')},text,'2026-12-02')
   assert.equal(compact,text)
 })
+
+test('长期稀疏训练排期按实际日期查询及触发，重启保留题目和执行指令',async t => {
+  const {make,setTime} = await fixture(t)
+  const sent=[], drafts=[], generations=[]
+  const service = make({sendPrivate:async(_id,text)=>sent.push(text)},async(plan,ctx)=>{
+    generations.push({prompt:plan.prompt,targetDate:ctx.targetDate})
+    return '今天按新规则做练习。'
+  })
+  service.draftTask = async ({content,previous}) => {
+    drafts.push(previous?.subject)
+    return {subject:content,prompt:'根据当日情况安排'+content}
+  }
+  const old = await service.start(userId,{target:'图论训练',slots:[{time:'09:00',kind:'dates',dates:['2027-04-16','2027-12-01']}]})
+  assert.equal(old.taskEmbedding.length,256)
+  assert.equal(old.startDate,'2027-04-16')
+  assert.equal(service.nextDue(old),'2027-04-16T01:00:00.000Z')
+  const edited = await service.edit(userId,'training',null,{...old,target:'图论补题',slots:[{time:'11:00',kind:'monthly',daysOfMonth:[29,31]}]})
+  assert.deepEqual(drafts,[undefined,'图论训练'])
+  assert.notEqual(old.taskIndexKey,edited.taskIndexKey)
+  assert.equal(edited.prompt,'根据当日情况安排图论补题')
+  const reopened=make({sendPrivate:async(_id,text)=>sent.push(text)},service.generate)
+  reopened.draftTask=service.draftTask
+  await reopened.init({start:false})
+  setTime(formatTime('08','12:00'))
+  await reopened.tick()
+  assert.deepEqual(sent,[])
+  setTime(formatTime('29','11:00'))
+  await reopened.tick()
+  assert.deepEqual(generations,[{prompt:edited.prompt,targetDate:'2026-12-29'}])
+  assert.equal(reopened.nextDue(reopened.get(userId)),'2026-12-31T03:00:00.000Z')
+})

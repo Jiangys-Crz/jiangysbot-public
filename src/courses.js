@@ -1,4 +1,5 @@
 import { extractQQ, shanghaiDate, shanghaiTime, textToList, weekdayLabel } from './utils.js'
+import { examTimes } from './schedule-reminders.js'
 
 function dateAt(offset = 0) { return shanghaiDate(new Date(Date.now() + offset * 86400000)) }
 function dayAfter(date, days) { const [y, m, d] = String(date).split('-').map(Number); const value = new Date(Date.UTC(y, m - 1, d + days)); return value.toISOString().slice(0, 10) }
@@ -11,6 +12,31 @@ function weekdayDate(offset, weekdayNumber) {
   return dayAfter(start, offset * 7 + weekdayNumber - 1)
 }
 function clockMinutes(value) { const match = String(value || '').match(/^(\d{1,2}):(\d{2})$/); return match && Number(match[1]) * 60 + Number(match[2]) }
+function examDateInText(text) {
+  const token = /(?:(\d{4}|去年|今年|明年)(?:年|[-/.])?)?(\d{1,2})(?:月|[-/.])(\d{1,2})(?:日|号)?/gu
+  const matches = [...text.matchAll(token)]
+  if (!matches.length || matches.length > 2) return null
+  const year = Number(dateAt().slice(0,4))
+  function calendarDate(match, defaultYear) {
+    const [, y, m, d] = match
+    const yyyy = {去年:year-1,今年:year,明年:year+1}[y] || Number(y) || defaultYear
+    const date = [yyyy,m.padStart(2,'0'),d.padStart(2,'0')].join('-')
+    return dayAfter(date,0) === date ? date : null
+  }
+  const [first, second] = matches
+  const start = calendarDate(first,year)
+  if (!start) return null
+  const afterFirst = first.index + first[0].length
+  const tail = text.slice(afterFirst)
+  const shortEnd = tail.match(/^(?:至|到|[～~—–-])(\d{1,2})[日号]/u)
+  if (!second && !shortEnd) return {date:start,title:start+'考试'}
+  if (second && !/^(?:至|到|[～~—–-])$/u.test(text.slice(afterFirst,second.index))) return null
+  const endMatch = second || [null,null,first[2],shortEnd[1]]
+  const endYear = Number(start.slice(0,4)) + (Number(endMatch[2]) < Number(first[2]) ? 1 : 0)
+  const end = calendarDate(endMatch,endYear)
+  if (!end || end < start) return null
+  return {range:{start,end},title:start+' 至 '+end+' 考试'}
+}
 const TABLE = {
   TodayCourse: { title: '今日课程', kind: 'course', emoji: '📅', unit: '节' }, TomorrowCourse: { title: '明日课程', kind: 'course', emoji: '📅', unit: '节' }, AllCourse: { title: '全部课程', kind: 'course', emoji: '📅', unit: '节' },
   TodayExams: { title: '今日考试', kind: 'exam', emoji: '📝', unit: '场' }, TomorrowExams: { title: '明日考试', kind: 'exam', emoji: '📝', unit: '场' }, AllExams: { title: '考试安排', kind: 'exam', emoji: '📝', unit: '场' },
@@ -22,6 +48,8 @@ export function detectCourseQuery(text, recentDays = 7) {
   if (/课程帮助|怎么查课|查询帮助/.test(t)) return { help: true, strict: true }
   const exact = t.match(/^(\d{4}-\d{2}-\d{2})(课程|考试)$/)
   if (exact) return { api: exam ? 'AllExams' : 'AllCourse', date: exact[1], title: exact[0], strict: true }
+  const calendar = exam && examDateInText(t)
+  if (calendar) return {api:'AllExams',...calendar,strict:true}
   for (const [word, offset] of [['大后天', 3], ['后天', 2]]) if (t.includes(word) && (exam || course)) return { api: exam ? 'AllExams' : 'AllCourse', date: dateAt(offset), title: `${word}${exam ? '考试' : '课程'}`, strict: true }
   if (/明日|明天|明儿/.test(t) && (exam || course)) return { api: exam ? 'TomorrowExams' : 'TomorrowCourse', strict: true }
   if (!exam && /(?:接下来|之后|后面|剩下|剩余|还剩|待上).{0,8}(?:课程|课)|(?:课程|课).{0,8}(?:接下来|之后|后面|剩下|剩余|还剩|待上)/.test(t)) return { api: 'TodayCourse', title: '今日剩余课程', remaining: true, strict: true }
@@ -50,11 +78,24 @@ export function detectCourseQuery(text, recentDays = 7) {
   if (/这周|本周|这星期|这个星期/.test(t) && (exam || course)) { const range = weekRange(0); return { api: exam ? 'AllExams' : 'AllCourse', range, title: `本周${exam ? '考试' : '课程'}`, weeklySchedule: !exam, strict: true } }
   if (/下周|下星期|下个星期|下礼拜/.test(t) && (exam || course)) return { api: exam ? 'AllExams' : 'AllCourse', range: weekRange(1), title: `下周${exam ? '考试' : '课程'}`, weeklySchedule: !exam, strict: true }
   const commands = ['TodayCourse', 'TomorrowCourse', 'AllCourse', 'AllExams', 'TodayExams', 'TomorrowExams']; const command = commands.find((c) => t.includes(c.toLowerCase())); if (command) return { api: command, strict: true }
-  if (/所有|全部/.test(t) && exam) return { api: 'AllExams', strict: true }; if (/所有|全部/.test(t) && course) return { api: 'AllCourse', strict: true }
-  if (/课表|有什么课|课程安排/.test(t)) return { api: 'TodayCourse', strict: true }; if (/考试安排|考表/.test(t)) return { api: 'AllExams', strict: true }
+  if (exam && /历史考试|之前的考试|过去的考试|考过的|已结束的?考试|考试历史/.test(t)) return { api:'AllExams', examScope:'past', title:'历史考试', strict:true }
+  if (/所有|全部/.test(t) && exam) return { api:'AllExams', examScope:'all', title:'全部考试', strict:true }
+  if (/所有|全部/.test(t) && course) return { api:'AllCourse', strict:true }
+  if (/课表|有什么课|课程安排/.test(t)) return { api: 'TodayCourse', strict: true }
+  if (/考试安排|考表/.test(t) || /^(?:请|麻烦)?(?:帮我)?(?:查(?:一下|查|看|询)?|看(?:一下|看)?|列出)?(?:我的?|接下来)?(?:还有|有)?(?:哪些|什么)?考试(?:信息|时间)?(?:吗|呢)?[？?。！!]*$/u.test(t)) {
+    return { api:'AllExams', examScope:'upcoming', title:'待考安排', strict:true }
+  }
   return null
 }
 function itemDate(item, kind) { return String(kind === 'course' ? item.date || item.course_time || '' : item.exam_time || '').match(/\d{4}-\d{2}-\d{2}/)?.[0] }
+function examHasEnded(item, current) {
+  const date = itemDate(item,'exam')
+  if (!date) return null
+  if (date !== current.date) return date < current.date
+  const times = examTimes(item)
+  // A date-only exam stays visible for the entire day.
+  return Boolean(times && clockMinutes(times.end) <= current.hour * 60 + current.minute)
+}
 function dash(value) { return value == null || String(value).trim() === '' ? '—' : String(value).trim() }
 // 日期文案统一带上周几：2026-09-07（周一）。无日期时原样返回占位符。
 function dateWithWeekday(value) {
@@ -78,6 +119,9 @@ export class CourseService {
     if (meta.date) list = list.filter((item) => itemDate(item, base.kind) === meta.date)
     if (meta.range) list = list.filter((item) => { const date = itemDate(item, base.kind); return date && date >= meta.range.start && date <= meta.range.end })
     const currentTime = shanghaiTime(now)
+    if (meta.examScope === 'upcoming' || meta.examScope === 'past') {
+      list = list.filter(item => examHasEnded(item,currentTime) === (meta.examScope === 'past'))
+    }
     const queryDate = meta.date || (meta.api.startsWith('Today') ? currentTime.date : meta.api.startsWith('Tomorrow') ? dayAfter(currentTime.date, 1) : undefined)
     if (meta.remaining && base.kind === 'course') {
       const nowMinutes = currentTime.hour * 60 + currentTime.minute
@@ -111,6 +155,8 @@ export class CourseService {
     const meta = payload._meta
     const list = meta.kind === 'course' ? payload.courses || [] : payload.exams || []
     if (!list.length) {
+      if (meta.examScope === 'upcoming') return '目前没有查到已排期且尚未结束的考试。'
+      if (meta.examScope === 'past') return '目前没有查到已结束的考试记录。'
       const date = meta.queryDate ? ` · ${dateWithWeekday(meta.queryDate)}` : ''
       const subject = meta.kind === 'exam' ? '考试安排' : meta.remaining ? '尚未结束的课程' : '课程安排'
       return `${meta.emoji} ${meta.title || '暂无安排'}${date}\n当前课表中暂未查到${subject}。`

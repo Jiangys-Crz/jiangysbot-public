@@ -24,6 +24,10 @@ async function fixture(t) {
   bot.reply=async(_,m)=>messages.push(m)
   bot.ai={async complete(msg,o){
     if (o.tools) { inputs.push(JSON.parse(msg[1].content));return [routes.shift()] }
+    if (o.label==='编写定时任务提示词') {
+      const {content}=JSON.parse(msg[1].content)
+      return JSON.stringify({subject:content,prompt:'请用一句话提醒本人'+content+'。'})
+    }
     throw new Error('源数据回执')
   }}
   const event={message_type:'private',qqOfficial:true,user_id:user,receivedAt:at}
@@ -71,6 +75,50 @@ test('改内容必须来自用户原话，凌晨调整一次性日期须保留�
   assert.equal(bot.reminders.list(user)[0].dueAt,'2026-12-02T01:00:00.000Z')
   await ask('把带借书证改成取包裹',tool('edit',{reference:'带借书证',content:'付货款'}))
   assert.equal(bot.reminders.list(user)[0].content,'带借书证')
+})
+
+test('自然对话给任务改月日期、工作日与多选日期，查询实际保存的执行提示词',async t=>{
+  const {bot,ask,plans} = await fixture(t)
+  const alarm = bot.reminders.list(user)[0]
+  for (const [when,expected] of [
+    ['每月1日和15日的08:20',{kind:'monthly',daysOfMonth:[1,15]}],
+    ['工作日的08:20',{kind:'workdays'}],
+    ['12月7日、9日和15日的08:20',{kind:'dates',dates:['2026-12-07','2026-12-09','2026-12-15']}],
+  ]) {
+    await ask('把带借书证改到'+when,tool('edit',{reference:'带借书证',when}))
+    const current=bot.reminders.taskFor(user,alarm.id)
+    assert.deepEqual(current.recurrence,{...expected,hour:8,minute:20,until:null})
+    assert.equal(current.prompt,alarm.prompt)
+    await ask('把区域赛训练改到'+when,tool('edit',{reference:'区域赛训练',when}))
+    assert.deepEqual(plans.list()[0].slots,[{...expected,time:'08:20',dayOffset:0}])
+  }
+  assert.match(await ask('带借书证的执行提示词是什么',tool('list',{reference:'带借书证'})),/请用一句话提醒本人带借书证/)
+})
+
+test('检索匹配到执行提示词时先列候选，用户确认才可以变更',async t=>{
+  const {bot,event,ask,inputs} = await fixture(t)
+  const alarm=await bot.reminders.add(event,{
+    content:'到点核对库存',dueAt:new Date(at+3600000),subject:'核对物资',prompt:'查看防汛应急清单，确认雨衣和沙袋是否齐全。',
+  })
+  const question=await ask('把雨衣和沙袋那条任务改到18:00',tool('edit',{reference:'雨衣和沙袋',when:'18:00'}))
+  assert.match(question,/核对物资/)
+  assert.match(question,/哪一项/)
+  assert.equal(bot.reminders.taskFor(user,alarm.id).dueAt,alarm.dueAt)
+  assert.ok(inputs.at(-1).retrievedTasks.some(row=>row.title==='核对物资'))
+  assert.doesNotMatch(JSON.stringify(inputs.at(-1)),/taskEmbedding|私人物品/)
+  await ask('第一个',tool('edit',{reference:'第一个',continuation:true}))
+  assert.equal(bot.reminders.taskFor(user,alarm.id).dueAt,'2026-12-02T10:00:00.000Z')
+})
+
+test('查询某项提醒后可用“它”改时间，多个结果仍需澄清',async t=>{
+  const {bot,ask}=await fixture(t)
+  const id=bot.reminders.list(user)[0].id
+  await ask('带借书证什么时候提醒',tool('list',{reference:'带借书证'}))
+  await ask('把它调到下午四点',tool('edit',{reference:'它',when:'下午四点'}))
+  assert.equal(bot.reminders.taskFor(user,id).dueAt,'2026-12-02T08:00:00.000Z')
+  await ask('我的所有定时任务',tool('list'))
+  assert.match(await ask('把它改到晚上八点',tool('edit',{reference:'它',when:'晚上八点'})),/哪一项/)
+  assert.equal(bot.reminders.taskFor(user,id).dueAt,'2026-12-02T08:00:00.000Z')
 })
 
 test('早上或晚上只是时段，误选编辑工具不能改写旧任务；明确早晚多久仍可改期',async t=>{
@@ -244,4 +292,17 @@ test('时间范围和事项关键词独立，今天的概览不继承旧话题�
   assert.doesNotMatch(tonight,/去展厅检查机器|带借书证/)
   const following=await ask('后天的任务呢',tool('list',{dateScope:'今天'}))
   assert.match(following,/后天没有/)
+})
+
+test('旧竞赛计划查询只显示简短主题，详细查询仍能读到原安排',async t=>{
+  const {bot,event,messages}=await fixture(t)
+  const original='请为我安排每周一和周三的区域赛 VP，当天做整场训练。其余日子安排算法题练习，并在当天上午九点和前一天晚上九点分别提醒我接下来的刷题计划。'
+  const vp=vpFixture(bot,event,messages)
+  await vp.add(original,original)
+  const filter='区域赛'
+  await bot.taskDialog.show(event,filter)
+  assert.match(messages.at(-1),/竞赛训练（VP 和刷题）/)
+  assert.ok(!messages.at(-1).includes(original))
+  await bot.taskDialog.show(event,filter,null,true)
+  assert.ok(messages.at(-1).includes(original))
 })

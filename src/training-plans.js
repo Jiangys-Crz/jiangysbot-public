@@ -1,5 +1,9 @@
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { activityRuleFor, activityRulesFor, applicablePlanMoves, campusBusy, explicitActivityDays, minuteOf, moveSummary, originalPlanBlocks, overlaps, planActivityRows, remainingPlanBlocks, reminderPlanMoves, sameActivity, slotChoices, slotStillFree, staleActivity, topicPreviewScope, usesDatedPlan } from './activity-slots.js'
+import { calendarMatches, nextCalendarDate, normalizeCalendarRule } from './task-recurrence.js'
+import { prepareTaskRecord, taskInstructionFields } from './task-record.js'
+import { indexTaskRecord } from './task-retrieval.js'
 import { SendPacer } from './human-delay.js'
 import { chineseNumber } from './reminders.js'
 import { DATA_DIR, extractQQ, isQQOpenId, readJson, shanghaiDate, shanghaiTime, textToList, weekdayLabel, writeJson } from './utils.js'
@@ -27,8 +31,9 @@ function normalizeSlot(slot) {
     throw invalid('提醒星期需为周一至周日。')
   }
   const time = `${match[1].padStart(2, '0')}:${match[2]}`
-  const weekdays = [...new Set(slot.weekdays)].sort((a, b) => a - b)
-  return weekdays.length && weekdays.length < 7 ? { time, dayOffset, weekdays } : { time, dayOffset }
+  const rule = normalizeCalendarRule(slot)
+  if (rule.kind === 'weekly') return rule.weekdays.length < 7 ? {time, dayOffset, weekdays:rule.weekdays} : {time, dayOffset}
+  return rule.kind === 'daily' ? {time,dayOffset} : {time,dayOffset,...rule}
 }
 
 export function trainingPlanInput(input) {
@@ -41,8 +46,11 @@ export function trainingPlanInput(input) {
   if (!MODES.has(mode)) throw invalid('无效的计划类型。')
   const platform = String(input.platform || 'auto').trim().toLowerCase()
   if (!['codeforces', 'cf', 'codeforces-only', 'qoj', 'icpc', 'ccpc', 'auto'].includes(platform)) throw invalid('请选择 Codeforces、QOJ 或已有的赛事筛选。')
+  const activityRule = ['training','general'].includes(mode) ? activityRuleFor(target) : null
   return {
-    time: slots[0].time, slots, mode, target,
+    ...(mode==='general' && {datedPlan:usesDatedPlan({...input,mode,target,activityRule}),
+      ...(input.planTopic && {planTopic:cleanText(input.planTopic,60)})}),
+    ...(activityRule && {activityRule}), ...taskInstructionFields(input), time: slots[0].time, slots, mode, target,
     platform: platform === 'cf' ? 'codeforces' : platform,
     difficulty: cleanText(input.difficulty, 40).replace(/\s+/g, ' '),
     planText: cleanText(input.planText, 800).replace(/(?:https?:\/\/|www\.)[^\s<>]+/gi, '').trim(),
@@ -54,6 +62,13 @@ function planKey(userId, mode, taskId) {
   if (!taskId) return mode === 'training' ? userId : `${userId}:${mode}`
   if (!validTaskId(taskId)) throw invalid('无效的定时任务标识。')
   return `${userId}:${mode}:${taskId}`
+}
+function datedScope(plan) {
+  const scope=planKey(plan.userId,plan.mode || 'training',plan.taskId)
+  if (plan.mode==='general' && plan.previewTopic && !plan.taskId) {
+    return topicPreviewScope(plan.userId,plan.previewTopic)
+  }
+  return scope
 }
 function slotKey(slot) { return `${slot.time}/${slot.dayOffset}` }
 
@@ -88,13 +103,11 @@ function planResult(output) {
     .filter(url => typeof url === 'string' && /^https?:\/\//i.test(url) && url.length <= 2048 && URL.canParse(url)).slice(0, HISTORY_SIZE)
   const brief = output?.briefVersion === 2 && typeof output?.brief === 'string' && output.brief.trim() && output.brief.length <= MAX_PLAN_LENGTH &&
     linkedUrls(output.brief).every(url=>urls.includes(url)) ? output.brief : ''
-  return { text, urls, ...(brief && {brief,briefVersion:2}) }
+  const planTopic=cleanText(output?.planTopic,60)
+  return { text, urls, ...(brief && {brief,briefVersion:2}),...(planTopic && {planTopic}) }
 }
 
 const weekday = date => new Date(date + 'T00:00:00Z').getUTCDay() || 7
-function matchesWeekday(slot, date) {
-  return !slot.weekdays || slot.weekdays.includes(weekday(date))
-}
 
 function vpPauseDays(value) {
   if (!Array.isArray(value) || value.some(day => !Number.isInteger(day) || day < 1 || day > 7)) throw invalid('VP 活动日需为周一至周日。')
@@ -109,15 +122,28 @@ function slotPaused(plan, slot, date) {
 
 // Edits limited to VP notification days retain the slots array so other
 // deliveries and retries that already started can finish on their own schedule.
-function currentSlot(current, original, slot, date) {
-  return current?.slots === original.slots && !slotPaused(current,slot,date)
+function slotRuns(plan, slot, date, moves) {
+  if (!plan || plan.paused) return false
+  const target = offsetDate(date,slot.dayOffset)
+  const overrides = applicablePlanMoves(moves,planKey(plan.userId,plan.mode,plan.taskId),target)
+  const movedHere = overrides.filter(move => move.date===target && calendarMatches(slot,offsetDate(move.sourceDate,-slot.dayOffset)))
+  if (movedHere.some(move => move.kind!=='vp' || !plan.pausedVpWeekdays?.includes(weekday(move.sourceDate)))) return true
+  const departures=overrides.filter(move=>move.sourceDate===target)
+  if (departures.length) {
+    const original=departures.find(move=>Array.isArray(move.sourceBlocks))?.sourceBlocks || []
+    const remaining=remainingPlanBlocks(original,departures).filter(b=>b.kind!=='vp' || !plan.pausedVpWeekdays?.includes(weekday(target)))
+    return remaining.length>0 && calendarMatches(slot,date)
+  }
+  return calendarMatches(slot,date) && !slotPaused(plan,slot,date)
+}
+
+function currentSlot(current, original, slot, date, moves) {
+  return current?.slots === original.slots && slotRuns(current,slot,date,moves)
 }
 
 function firstDeliveryDate(slots, now) {
-  for (let offset = 0; offset <= 7; offset++) {
-    const day = offsetDate(now.date, offset)
-    if (slots.some(slot => matchesWeekday(slot, day) && (offset > 0 || now.time <= slot.time))) return day
-  }
+  const dates = slots.map(slot=>nextCalendarDate(slot,slot.time < now.time ? offsetDate(now.date,1) : now.date)).filter(Boolean)
+  if (dates.length) return dates.sort()[0]
   throw invalid('没有可用的提醒日期。')
 }
 
@@ -270,11 +296,14 @@ export class TrainingPlanService {
     this.clock = options.clock || Date.now
     this.generate = options.generate
     this.review = options.review
+    this.draftTask = options.draftTask
     this.compact = options.compact
     this.presenting = new WeakMap()
     this.plans = new Map()
     this.deliveries = new Map()
     this.dated = new Map()
+    this.activityMoves = []
+    this.selectingActivity = Promise.resolve()
     this.inFlight = new Map()
     this.generating = 0
     this.retries = new Map()
@@ -286,11 +315,14 @@ export class TrainingPlanService {
 
   async init({start = true} = {}) {
     const saved = await readJson(this.file, {})
+    const indexedRecords = new Map()
     for (const plan of Array.isArray(saved?.plans) ? saved.plans : []) {
       if (!isQQOpenId(plan?.userId)) continue
       try {
         const settings = trainingPlanInput(plan)
-        this.plans.set(planKey(plan.userId, settings.mode, plan.taskId), { ...plan, ...settings,
+        const indexed = indexTaskRecord(plan)
+        if (indexed !== plan) indexedRecords.set(plan,indexed)
+        this.plans.set(planKey(plan.userId, settings.mode, plan.taskId), { ...indexed, ...settings,
           ...(settings.mode === 'training' && {pausedVpWeekdays:vpPauseDays(plan.pausedVpWeekdays ?? [])}) })
       } catch { this.logger.warn(TOPIC, '已跳过无法读取的计划') }
     }
@@ -300,7 +332,7 @@ export class TrainingPlanService {
       // Older records had one daily dispatch. Carry its slot forward on upgrade.
       const slots = delivery.slots ?? (plan ? [slotKey(plan.slots[0])] : ['*'])
       const { briefs, ...rest } = delivery
-      if (plan?.mode && plan.mode !== 'training') {
+      if (!usesDatedPlan(plan || {mode:key.split(':')[1] || 'training'})) {
         this.deliveries.set(key, { ...delivery, slots })
         continue
       }
@@ -314,13 +346,22 @@ export class TrainingPlanService {
       const [id, mode = 'training'] = scope.split(':')
       if (isQQOpenId(id) && MODES.has(mode) && validDate(day) && typeof record?.text === 'string' && record.text.trim() && record.text.length <= MAX_PLAN_LENGTH) this.dated.set(key, planResult(record))
     }
+    this.activityMoves = (Array.isArray(saved?.activityMoves) ? saved.activityMoves : []).filter(move =>
+      isQQOpenId(move?.userId) && typeof move.scope==='string' && move.scope.split(':')[0]===move.userId &&
+      validDate(move.sourceDate) && validDate(move.date) && Number.isFinite(minuteOf(move.start)) &&
+      minuteOf(move.end)-minuteOf(move.start)===move.durationMinutes && move.durationMinutes>0)
     for (const entry of Array.isArray(saved?.retries) ? saved.retries : []) {
       const plan = this.plans.get(entry?.key)
-      const slot = plan?.slots.find(s => slotKey(s) === entry.stamp)
-      if (!slot || !validDate(entry.date) || !Number.isFinite(entry.at) || slotPaused(plan,slot,entry.date)) continue
+      if (!validDate(entry?.date)) continue
+      const slot = plan?.slots.find(s => slotKey(s) === entry.stamp && slotRuns(plan,s,entry.date,this.activityMoves))
+      if (!slot || !Number.isFinite(entry.at)) continue
       this.retries.set(`${entry.key}/${entry.date}/${entry.stamp}`, {...entry, plan, slot})
     }
-    this.prune(this.dated)
+    this.prune(this.dated,this.activityMoves)
+    if (indexedRecords.size) {
+      // Preserve all older records and delivery receipts when adding retrieval metadata.
+      await writeJson(this.file,{...saved,plans:saved.plans.map(plan=>indexedRecords.get(plan) || plan)})
+    }
     if (start) {
       this.reschedule()
       await this.tick()
@@ -345,22 +386,121 @@ export class TrainingPlanService {
       if (owner === userId && mode === 'training' && linkedUrls(record.text).some(url =>
         /^https?:\/\/(?:www\.)?(?:codeforces\.com\/(?:gym|contest)\/\d+|(?:qoj\.ac|contest\.ucup\.ac)\/contest\/\d+)\/?(?:virtual\/?)?$/i.test(url))) {
         const delivery = this.deliveries.get(scope)
+        const move=this.activityMoves.find(item=>item.kind==='vp' && item.scope===scope && item.sourceDate===targetDate)
+        const actualDate=move?.date || targetDate
         let lastDeliveredAt = 0
         if (delivery?.lastDeliveredTargetDate) {
-          if (delivery.lastDeliveredTargetDate === targetDate) lastDeliveredAt = delivery.lastDeliveredAt
+          if (delivery.lastDeliveredTargetDate === actualDate || delivery.lastDeliveredTargetDate === targetDate) lastDeliveredAt = delivery.lastDeliveredAt
         } else if (validDate(delivery?.date)) {
           for (const stamp of delivery.slots) {
             const match = /^([01]\d:[0-5]\d|2[0-3]:[0-5]\d)\/([01])$/.exec(stamp)
-            if (match && offsetDate(delivery.date, Number(match[2])) === targetDate) {
+            if (match && [actualDate,targetDate].includes(offsetDate(delivery.date, Number(match[2])))) {
               lastDeliveredAt = Math.max(lastDeliveredAt, Date.parse(delivery.date + 'T' + match[1] + ':00+08:00'))
             }
           }
         }
-        results.push({targetDate, ...(taskId && {taskId}), text:record.brief || record.text, ...(lastDeliveredAt && {lastDeliveredAt})})
+        results.push({targetDate:actualDate, ...(taskId && {taskId}), text:move ? moveSummary({...move,references:move.references?.length?move.references:record.urls}) : record.brief || record.text, ...(lastDeliveredAt && {lastDeliveredAt})})
       }
     }
     return results.sort((a,b) => b.targetDate.localeCompare(a.targetDate))
   }
+  activitiesOn(userId, date, agenda = {}) {
+    if (!isQQOpenId(userId) || !validDate(date) || !this.privateAllowed(userId)) return []
+    if (!Object.hasOwn(agenda,'reminderService') && !Object.hasOwn(agenda,'reminders') &&
+      this.config.value.reminders?.enabled && this.reminderService?.allowed(userId)) agenda={...agenda,reminderService:this.reminderService}
+    return planActivityRows(this,userId,date,agenda)
+  }
+
+  async courseConflicts(userId, changed, agenda = {}) {
+    if (!isQQOpenId(userId) || !validDate(changed?.date) || !this.privateAllowed(userId)) return []
+    const load = () => typeof agenda==='function' ? agenda() : agenda
+    // A saved weekly activity may have an afternoon preference but no fixed start.
+    // Resolve that day's real plan before treating it as an occupied interval.
+    for (const [scope,plan] of this.plans) {
+      if(this.config.value.trainingPlans?.enabled===false || plan.userId!==userId || plan.mode!=='training' || plan.paused || plan.startDate>changed.date ||
+         plan.pausedVpWeekdays?.includes(weekday(changed.date)) || plan.activityRule || this.dated.has(scope+'/'+changed.date) ||
+         applicablePlanMoves(this.activityMoves,scope,changed.date).length) continue
+      const activity = plan.target.split(/[，,。；;\n]/u).find(clause=>/vp|虚拟赛/i.test(clause) && !/提醒|推送|不打|暂停/u.test(clause))
+      if(!activity || !explicitActivityDays(activity)?.includes(weekday(changed.date))) continue
+      // If the source cannot be verified, let the caller distinguish unknown availability.
+      await this.resolvePlan(plan,{targetDate:changed.date,date:shanghaiDate(new Date(this.clock()))},{detailed:true})
+    }
+    return this.activitiesOn(userId,changed.date,load()).filter(a=>overlaps(a,changed))
+  }
+
+  unspecifiedBusy(userId,date) {
+    const busy=[]
+    if (this.config.value.trainingPlans?.enabled===false) return busy
+    for(const [scope,plan] of this.plans) {
+      if(plan.userId!==userId || plan.paused || !['training','general'].includes(plan.mode) || plan.startDate>date ||
+        this.dated.has(scope+'/'+date) || plan.activityRule || applicablePlanMoves(this.activityMoves,scope,date).length) continue
+      for(const clause of plan.target.split(/[，,。；;\n]/u)) {
+        if(/提醒|通知|推送|不打|取消/u.test(clause) || !explicitActivityDays(clause)?.includes(weekday(date))) continue
+        if(/vp|虚拟赛/i.test(clause) && plan.pausedVpWeekdays?.includes(weekday(date))) continue
+        const band=clause.match(/上午|早上|下午|晚上|傍晚/u)?.[0]
+        if(band) busy.push({date,start:band==='下午'?'12:00':/晚上|傍晚/.test(band)?'18:00':'00:00',
+          end:band==='下午'?'18:00':/晚上|傍晚/.test(band)?'23:59':'12:00'})
+      }
+    }
+    return busy
+  }
+
+  suggestActivityMoves(userId, activity, agenda = {}) {
+    if (!validDate(activity?.date) || !Number.isInteger(activity.durationMinutes)) return []
+    if (typeof agenda==='function') agenda=agenda()
+    const source=this.activitiesOn(userId,activity.date,agenda).find(a=>sameActivity(a,activity))
+    if (!source || source.version!==activity.version || Date.parse(source.date+'T'+source.end+':00+08:00')<=this.clock()) return []
+    return slotChoices(source,date=>this.occupiedDuringMove(userId,source,date,agenda),this.clock())
+  }
+
+  occupiedDuringMove(userId,source,date,agenda) {
+    return [
+      ...campusBusy(agenda,date),
+      ...this.unspecifiedBusy(userId,date),
+      ...this.activitiesOn(userId,date,agenda).filter(a=>!sameActivity(a,source))
+        .map(a=>a.kind==='vp' && source.kind==='vp' ? {date,start:'00:00',end:'23:59'} : a),
+    ]
+  }
+
+  moveActivity(userId, activity, choice, agenda) {
+    const save=()=>this.confirmActivityMove(userId,activity,choice,agenda)
+    const pending=this.selectingActivity.then(save,save)
+    this.selectingActivity=pending
+    return pending
+  }
+
+  async confirmActivityMove(userId, activity, choice, agenda) {
+    if (!isQQOpenId(userId) || !this.privateAllowed(userId) || typeof agenda!=='function') throw staleActivity()
+    const validate = () => {
+      const current=agenda()
+      const source=this.activitiesOn(userId,activity.date,current).find(a=>sameActivity(a,activity))
+      const now=this.clock()
+      if (!source || source.version!==activity.version || Date.parse(source.date+'T'+source.end+':00+08:00')<=now ||
+        !slotStillFree(source,choice,date=>this.occupiedDuringMove(userId,source,date,current),now)) throw staleActivity()
+      return source
+    }
+    if(activity.scope.startsWith('reminder:')){
+      const reminders=agenda().reminderService
+      if (!reminders || reminders.allowed?.(userId)===false) throw staleActivity()
+      return reminders.moveActivityOccurrence(userId,choice,validate,this.clock())
+    }
+    return this.commit((plans,_deliveries,dated,moves)=>{
+      const original=validate()
+      const index=moves.findIndex(m=>m.scope===original.scope && m.sourceDate===original.sourceDate && (m.blockId || 'legacy')===original.blockId)
+      const siblings=moves.filter(m=>m.scope===original.scope && m.sourceDate===original.sourceDate)
+      // Keep one immutable snapshot per source day, including across a second move.
+      const snapshot=siblings.find(m=>m.sourceBlocks)
+      const sourceBlocks=original.blockId!=='legacy' && (!snapshot || snapshot===moves[index]) ?
+        originalPlanBlocks(plans.get(original.scope),dated.get(original.scope+'/'+original.sourceDate),original.sourceDate,siblings) : null
+      const move = {userId,scope:original.scope,sourceDate:original.sourceDate,blockId:original.blockId,
+        date:choice.date,start:choice.start,end:choice.end,kind:original.kind,title:original.title,...(original.detail && {detail:original.detail}),
+        durationMinutes:original.durationMinutes,weekdays:original.weekdays || [],references:original.references || [],...(sourceBlocks && {sourceBlocks})}
+      if(index===-1) moves.push(move)
+      else moves[index]=move
+      return structuredClone(move)
+    })
+  }
+
   *pendingTimes(plan, firstDate, lastDate) {
     if (plan.paused) return
     const key = planKey(plan.userId, plan.mode, plan.taskId)
@@ -369,7 +509,7 @@ export class TrainingPlanService {
     const first = plan.startDate > firstDate ? plan.startDate : firstDate
     for (let date = first; date <= lastDate; date = offsetDate(date, 1)) {
       for (const slot of plan.slots) {
-        if (!matchesWeekday(slot,date) || slotPaused(plan,slot,date) || (created?.date === date && slot.time < created.time)) continue
+        if (!slotRuns(plan,slot,date,this.activityMoves) || (created?.date === date && slot.time < created.time)) continue
         if (slotHandled(last,date,slotKey(slot))) continue
         yield new Date(date + 'T' + slot.time + ':00+08:00').toISOString()
       }
@@ -378,7 +518,25 @@ export class TrainingPlanService {
   nextDue(plan, now = this.clock()) {
     const today = shanghaiDate(new Date(now))
     const first = plan.startDate > today ? plan.startDate : today
-    return this.pendingTimes(plan, first, offsetDate(first, 7)).next().value || null
+    if (plan.paused) return null
+    const last = this.deliveries.get(planKey(plan.userId,plan.mode,plan.taskId))
+    const created = shanghaiTime(new Date(plan.createdAt || now))
+    const times = []
+    for (const slot of plan.slots) {
+      const allowed = plan.pausedVpWeekdays?.length ? [1,2,3,4,5,6,7].filter(d=>
+        !plan.pausedVpWeekdays.includes((d-1+slot.dayOffset)%7+1)) : undefined
+      const skipFirst = slotHandled(last,first,slotKey(slot)) || (created.date === first && slot.time < created.time)
+      const earliest = skipFirst ? offsetDate(first,1) : first
+      const scope = planKey(plan.userId,plan.mode,plan.taskId)
+      for(const move of this.activityMoves) if(move.scope===scope) {
+        const movedDate = offsetDate(move.date,-slot.dayOffset)
+        if(movedDate>=earliest && slotRuns(plan,slot,movedDate,this.activityMoves)) times.push(new Date(movedDate+'T'+slot.time+':00+08:00').toISOString())
+      }
+      let date = nextCalendarDate(slot,earliest,allowed)
+      while(date && !slotRuns(plan,slot,date,this.activityMoves)) date = nextCalendarDate(slot,offsetDate(date,1),allowed)
+      if (date) times.push(new Date(date+'T'+slot.time+':00+08:00').toISOString())
+    }
+    return times.sort()[0] || null
   }
 
   commit(change) {
@@ -386,18 +544,20 @@ export class TrainingPlanService {
       const plans = new Map(this.plans)
       const deliveries = new Map(this.deliveries)
       const dated = new Map(this.dated)
-      const result = change(plans, deliveries, dated)
+      const moves = [...this.activityMoves]
+      const result = change(plans, deliveries, dated, moves)
       if (!result) return null
-      this.prune(dated)
-      const retries = [...this.retries.values()].filter(r => currentSlot(plans.get(r.key),r.plan,r.slot,r.date) && Number.isFinite(r.at))
+      this.prune(dated,moves)
+      const retries = [...this.retries.values()].filter(r => currentSlot(plans.get(r.key),r.plan,r.slot,r.date,moves) && Number.isFinite(r.at))
         .map(({key,stamp,date,at}) => ({key,stamp,date,at}))
-      await writeJson(this.file, { plans: [...plans.values()], deliveries: Object.fromEntries(deliveries), dated: Object.fromEntries(dated), retries })
+      await writeJson(this.file, { plans: [...plans.values()], deliveries: Object.fromEntries(deliveries), dated: Object.fromEntries(dated), activityMoves:moves, retries })
       this.plans = plans
       this.deliveries = deliveries
       this.dated = dated
+      this.activityMoves = moves
       for (const [id, retry] of this.retries) {
         const current = plans.get(retry.key)
-        if (!currentSlot(current,retry.plan,retry.slot,retry.date)) this.retries.delete(id)
+        if (!currentSlot(current,retry.plan,retry.slot,retry.date,moves)) this.retries.delete(id)
         else retry.plan = current
       }
       return result
@@ -406,13 +566,16 @@ export class TrainingPlanService {
     return pending
   }
 
-  prune(dated) {
+  prune(dated,moves) {
     const today = shanghaiDate(new Date(this.clock()))
     const earliest = offsetDate(today, -PLAN_HISTORY_DAYS)
     const latest = offsetDate(today, PLAN_HORIZON_DAYS)
     for (const key of dated.keys()) {
       const day = key.split('/')[1]
       if (day < earliest || day > latest) dated.delete(key)
+    }
+    for (let i=moves.length-1;i>=0;i--) {
+      if (moves[i].sourceDate<earliest && moves[i].date<earliest) moves.splice(i,1)
     }
   }
 
@@ -432,8 +595,54 @@ export class TrainingPlanService {
     })
   }
 
+  movedText(scope, date) {
+    const reminderMoves=scope.includes(':general:preview-') ? reminderPlanMoves(this.reminderService,scope.split(':')[0]) : []
+    const moves = applicablePlanMoves([...this.activityMoves,...reminderMoves],scope,date)
+    if (!moves.length) return null
+    const departures=moves.filter(m=>m.sourceDate===date)
+    const plan=this.plans.get(scope)
+    const today = moves.filter(m=>m.date===date && (m.kind!=='vp' || !plan?.pausedVpWeekdays?.includes(weekday(m.sourceDate))))
+    const messages = today.map(move=>{
+      const original=this.dated.get(scope+'/'+move.sourceDate)
+      return moveSummary({...move,references:move.references?.length ? move.references : move.kind==='vp' ? original?.urls : []})
+    })
+    const record=this.dated.get(scope+'/'+date)
+    const original=originalPlanBlocks(plan,record,date,moves)
+    const remaining=remainingPlanBlocks(original,departures)
+      .filter(block=>block.kind!=='vp' || !plan?.pausedVpWeekdays?.includes(weekday(date)))
+    // Keep the full untouched destination body. On a partially edited date only
+    // the remaining blocks belong to its original schedule.
+    let retained=departures.length ? '' : record?.brief || record?.text || ''
+    const shown=activityRulesFor(retained)
+    for(const block of remaining.filter(b=>!shown.some(c=>c.start===b.start && c.end===b.end))) {
+      const entry=[block.start+'–'+block.end+' '+(block.detail || block.title),...(block.references || [])].join('\n')
+      retained+=(retained?'\n':'')+entry
+    }
+    if (retained) messages.push('原有安排：'+retained)
+    if (!messages.length) for (const move of departures.filter(m=>m.date!==date)) {
+      messages.push(move.title+'已改到 '+move.date+' '+move.start+'–'+move.end+'。')
+    }
+    return messages.join('\n\n') || null
+  }
+
   async resolvePlan(plan, context, options = {}) {
+    await this.pendingSave.catch(()=>{})
+    const scope=datedScope(plan)
+    const booked=usesDatedPlan(plan) && this.movedText(scope,context.targetDate)
+    if(booked && this.privateAllowed(plan.userId)) {
+      const move=this.activityMoves.find(m=>m.scope===scope && m.date===context.targetDate && m.kind==='vp')
+      if (move && !options.existingOnly && !move.references?.length && !this.dated.get(scope+'/'+move.sourceDate) && this.generate) {
+        const original=this.plans.get(scope) || plan
+        await this.resolveFullPlan(original,{...context,targetDate:move.sourceDate},{})
+      }
+      const message=this.movedText(scope,context.targetDate)
+      if (!message) throw staleActivity()
+      if(options.onTrigger) await this.reviewCached(plan,context,message)
+      return message
+    }
     const full = await this.resolveFullPlan(plan, context, options)
+    const changed=usesDatedPlan(plan) && this.movedText(scope,context.targetDate)
+    if (changed) return changed
     if (full === null || options.detailed || (plan.mode && plan.mode !== 'training')) return full
     const key = planKey(plan.userId, 'training', plan.taskId) + '/' + context.targetDate
     const saved = this.dated.get(key)
@@ -466,8 +675,8 @@ export class TrainingPlanService {
     if (!isQQOpenId(userId) || !MODES.has(mode) || !validDate(targetDate) ||
         targetDate < offsetDate(today, -PLAN_HISTORY_DAYS) || targetDate > offsetDate(today, PLAN_HORIZON_DAYS)) throw invalid('无效的计划身份、类别或目标日期。')
     if (!this.privateAllowed(userId)) throw new Error('缺少私聊权限')
-    if (mode !== 'training') return planResult(await this.generate(plan, context)).text
-    const scope = planKey(userId, mode, plan.taskId)
+    if (!usesDatedPlan(plan)) return existingOnly ? null : planResult(await this.generate(plan, context)).text
+    const scope = datedScope(plan)
     const key = scope + '/' + targetDate
     await this.pendingSave.catch(() => {})
     const snapshot = this.dated.get(key)
@@ -500,6 +709,7 @@ export class TrainingPlanService {
     this.generating++
     task.promise = Promise.resolve().then(async () => {
       const result = planResult(await this.generate(structuredClone(plan), run))
+      if (mode==='general' && (plan.planTopic || plan.previewTopic)) result.planTopic=cleanText(plan.planTopic || plan.previewTopic,60)
       await this.commit((_plans, _deliveries, dated) => {
         if (!this.privateAllowed(userId)) throw new Error('缺少私聊权限')
         if (this.inFlight.get(key) !== task) throw new Error('计划规则已变更，请重新查询。')
@@ -527,15 +737,18 @@ export class TrainingPlanService {
     const settings = trainingPlanInput(input)
     const now = new Date(this.clock())
     if (taskId) return this.edit(userId, settings.mode, taskId, settings)
-    const plan = { userId, ...settings, ...(settings.mode === 'training' && {pausedVpWeekdays:[]}),
-      createdAt: now.toISOString(), startDate: firstDeliveryDate(settings.slots, shanghaiTime(now)) }
+    const baseKey = planKey(userId,settings.mode)
+    const previous = append ? null : this.plans.get(baseKey)
+    const plan = await prepareTaskRecord({ ...taskInstructionFields(previous), userId, ...settings, ...(settings.mode === 'training' && {pausedVpWeekdays:[]}),
+      createdAt: now.toISOString(), startDate: firstDeliveryDate(settings.slots, shanghaiTime(now)) }, previous,this.draftTask)
     const saved = await this.commit((plans, deliveries, dated) => {
       let key = planKey(userId, settings.mode)
       if (append && plans.has(key)) {
         plan.taskId = randomUUID()
         key = planKey(userId, settings.mode, plan.taskId)
       }
-      if (plans.has(key)) return this.applyEdit(plans, deliveries, dated, key, settings)
+      if (!append && plans.get(key) !== previous) throw Object.assign(new Error('这项定时任务已发生变化，请重新查看。'),{status:409})
+      if (plans.has(key)) return this.applyEdit(plans, deliveries, dated, key, trainingPlanInput(plan))
       this.clearFuture(dated, key)
       plans.set(key, plan)
       const last = deliveries.get(key)
@@ -547,11 +760,16 @@ export class TrainingPlanService {
 
   async edit(userId, mode = 'training', taskId, input, {matches, moved = [], paused, pausedVpWeekdays} = {}) {
     const key = planKey(userId, mode, taskId)
-    const settings = trainingPlanInput({...input, mode})
+    const previous = this.plans.get(key)
+    if (!previous || (matches && !matches(previous))) throw Object.assign(new Error('这项定时任务已发生变化，请重新查看。'),{status:409})
+    const sameTarget=input.target===previous.target
+    const previousFields=sameTarget && mode==='general' ? {datedPlan:previous.datedPlan,planTopic:previous.planTopic} : {}
+    const candidate = trainingPlanInput({...taskInstructionFields(previous),...previousFields,...input,mode})
+    const settings = trainingPlanInput(await prepareTaskRecord(candidate,previous,this.draftTask))
     if (pausedVpWeekdays !== undefined && mode !== 'training') throw invalid('只有周期训练计划可以按 VP 活动日暂停提醒。')
     const newVpDays = pausedVpWeekdays === undefined ? undefined : vpPauseDays(pausedVpWeekdays)
     const saved = await this.commit((plans, deliveries, dated) =>
-      this.applyEdit(plans, deliveries, dated, key, settings, {matches, moved, paused, newVpDays}))
+      this.applyEdit(plans, deliveries, dated, key, settings, {matches:current=>current===previous && (!matches || matches(current)), moved, paused, newVpDays}))
     return structuredClone(saved)
   }
 
@@ -562,24 +780,26 @@ export class TrainingPlanService {
     const sameSchedule = nextPaused === Boolean(previous.paused) && JSON.stringify(trainingPlanInput(previous)) === JSON.stringify(settings)
     if (sameSchedule && (newVpDays === undefined || JSON.stringify(newVpDays) === JSON.stringify(previous.pausedVpWeekdays || []))) return previous
     const clock = shanghaiTime(new Date(this.clock()))
-    const plan = {...previous,...settings,updatedAt:new Date(this.clock()).toISOString()}
+    const plan = indexTaskRecord({...previous,...settings,updatedAt:new Date(this.clock()).toISOString()})
+    if (!settings.activityRule) delete plan.activityRule
+    if (!settings.planTopic) delete plan.planTopic
     if (sameSchedule) plan.slots = previous.slots
     if (paused != null) plan.paused = paused
     if (newVpDays !== undefined) plan.pausedVpWeekdays = newVpDays
     const last = deliveries.get(key)
     const sameDay = last?.date === clock.date
     const skipped = new Set(sameDay ? last.skippedSlots : [])
-    const oldSlots = new Set(previous.slots.filter(s=>matchesWeekday(s,clock.date)).map(slotKey))
+    const oldSlots = new Set(previous.slots.filter(s=>calendarMatches(s,clock.date)).map(slotKey))
     for (const slot of settings.slots) {
-      if (slot.time >= clock.time || !matchesWeekday(slot,clock.date) || slotPaused(plan,slot,clock.date)) continue
+      if (slot.time >= clock.time || !calendarMatches(slot,clock.date) || slotPaused(plan,slot,clock.date)) continue
       const stamp = slotKey(slot)
       if (slotHandled(last,clock.date,stamp)) continue
       if (slotPaused(previous,slot,clock.date) || !oldSlots.has(stamp)) skipped.add(stamp)
     }
     for (const [oldSlot,newSlot] of moved) {
-      if (slotHandled(last,clock.date,slotKey(oldSlot)) && matchesWeekday(oldSlot,clock.date) && matchesWeekday(newSlot,clock.date)) skipped.add(slotKey(newSlot))
+      if (slotHandled(last,clock.date,slotKey(oldSlot)) && calendarMatches(oldSlot,clock.date) && calendarMatches(newSlot,clock.date)) skipped.add(slotKey(newSlot))
     }
-    if (previous.target !== settings.target || previous.platform !== settings.platform || previous.difficulty !== settings.difficulty) {
+    if (previous.target !== settings.target || previous.platform !== settings.platform || previous.difficulty !== settings.difficulty || previous.prompt !== settings.prompt) {
       this.clearFuture(dated,key)
       if (last?.briefs) deliveries.set(key,{...last,briefs:{}})
     }
@@ -591,12 +811,13 @@ export class TrainingPlanService {
 
   async stop(userId, mode = 'training', taskId, {matches} = {}) {
     const key = planKey(userId, mode, taskId)
-    return this.commit((plans, deliveries, dated) => {
+    return this.commit((plans, deliveries, dated, moves) => {
       const plan = plans.get(key)
       if (!plan) return null
       if (matches && !matches(plan)) throw Object.assign(new Error('这项定时任务已发生变化，请重新查看。'),{status:409})
       this.clearFuture(dated, key)
       plans.delete(key)
+      for(let i=moves.length-1;i>=0;i--) if(moves[i].scope===key) moves.splice(i,1)
       const last = deliveries.get(key)
       if (last?.date === shanghaiDate(new Date(this.clock()))) deliveries.set(key, { date: last.date, slots: last.slots, skippedSlots:last.skippedSlots, urls: [] })
       else deliveries.delete(key)
@@ -617,7 +838,7 @@ export class TrainingPlanService {
   }
 
   async dispatch(key, plan, slot, date, clock) {
-    if (!currentSlot(this.plans.get(key),plan,slot,date)) return
+    if (!currentSlot(this.plans.get(key),plan,slot,date,this.activityMoves)) return
     const last = this.deliveries.get(key)
     const stamp = slotKey(slot)
     if (slotHandled(last,date,stamp)) return
@@ -630,9 +851,20 @@ export class TrainingPlanService {
     const excludeUrls = (last?.urls || []).filter(url => !previousUrls.has(url))
     let sent = false
     try {
+      if (this.draftTask && !plan.prompt) {
+        const indexed = await prepareTaskRecord(plan,plan,this.draftTask,{hydrate:true})
+        const saved = await this.commit(plans=>{
+          if (!currentSlot(plans.get(key),plan,slot,date,this.activityMoves)) return null
+          const current = {...plans.get(key),...taskInstructionFields(indexed),taskIndexKey:indexed.taskIndexKey,taskEmbedding:indexed.taskEmbedding}
+          plans.set(key,current)
+          return current
+        })
+        if (!saved) return
+        plan = saved
+      }
       const deliveryDate = shanghaiDate(new Date(clock()))
       const context = { slot: structuredClone(slot), date: deliveryDate, scheduledDate:date, targetDate, previous, excludeUrls }
-      const fixed = plan.mode === 'training'
+      const fixed = usesDatedPlan(plan) || Boolean(this.movedText(key,targetDate))
       const datedKey = key + '/' + targetDate
       const generated = fixed ? null : planResult(await this.generate(structuredClone(plan), context))
       let text = fixed ? await this.resolvePlan(plan, context, { onTrigger: true }) : generated.text
@@ -642,10 +874,12 @@ export class TrainingPlanService {
           const pending = this.inFlight.get(datedKey)
           if (pending) await pending.promise
           const current = this.dated.get(datedKey)
-          text = current && await this.displayPlan(datedKey,current,targetDate)
+          text = this.movedText(key,targetDate) || (current && (plan.mode==='training' ? await this.displayPlan(datedKey,current,targetDate) : current.text))
+          if (!slotRuns(this.plans.get(key),slot,date,this.activityMoves)) return
         }
+        text = this.movedText(key,targetDate) || text
         if (!text) throw new Error('当日计划已失效')
-        if (!currentSlot(this.plans.get(key),plan,slot,date) || slotHandled(this.deliveries.get(key),date,stamp) || !this.canSend(plan.userId)) return
+        if (!currentSlot(this.plans.get(key),plan,slot,date,this.activityMoves) || slotHandled(this.deliveries.get(key),date,stamp) || !this.canSend(plan.userId)) return
         if (shanghaiDate(new Date(clock())) !== deliveryDate) throw new Error('生成期间已跨日，重新核对送达日期。')
         await this.adapter.sendPrivate(plan.userId, fixed ? trainingMessageForDate(text,targetDate,deliveryDate) : text)
         sent = true
@@ -676,7 +910,7 @@ export class TrainingPlanService {
     } catch {
       const seconds = Math.max(60, Number(this.config.value.trainingPlans?.retryIntervalSeconds) || 300)
       const current = this.plans.get(key)
-      if (!currentSlot(current,plan,slot,date)) return
+      if (!currentSlot(current,plan,slot,date,this.activityMoves)) return
       this.retries.set(retryKey, { key, plan:current, slot, stamp, date, at: sent ? Infinity : clock() + seconds * 1000 })
       if (!sent) await this.commit(() => true)
       this.logger.warn(TOPIC, sent ? '消息已发送，保存送达状态失败' : '生成或发送计划失败，将重试该时段')
@@ -702,7 +936,7 @@ export class TrainingPlanService {
           if (this.plans.get(key) !== plan) break
           const latest = shanghaiTime(new Date(clock()))
           if (latest.date !== today.date) break
-          if (latest.time < slot.time || !matchesWeekday(slot, today.date)) continue
+          if (latest.time < slot.time || !slotRuns(plan,slot,today.date,this.activityMoves)) continue
           if (created?.date === today.date && created.time > slot.time) continue
           await this.dispatch(key, plan, slot, today.date, clock)
         }

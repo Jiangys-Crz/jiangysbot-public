@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { ReminderService, chineseNumber, nextOccurrence, parseAdminReminder, parseReminder, reminderClock, reminderUpdateFromInput } from '../src/reminders.js'
+import { ReminderService, chineseNumber, nextOccurrence, parseAdminReminder, parseCalendarRule, parseReminder, reminderClock, reminderUpdateFromInput } from '../src/reminders.js'
 import { JiangysBot } from '../src/bot.js'
 
 const now = new Date('2026-08-29T04:00:00.000Z')
@@ -444,7 +444,7 @@ test('后台编辑输入会以中国标准时间验证并计算下一次循环',
 test('后台编辑支持每天与每月多日期循环', () => {
   const daily = reminderUpdateFromInput({ content: '早点休息', dueAt: '2026-08-30T22:45', recurrence: { kind: 'daily' } }, now)
   assert.equal(daily.recurrence.kind, 'daily')
-  assert.equal(daily.dueAt.toISOString(), '2026-08-29T14:45:00.000Z')
+  assert.equal(daily.dueAt.toISOString(), '2026-08-30T14:45:00.000Z')
   const monthly = reminderUpdateFromInput({ content: '缴费', dueAt: '2026-08-30T08:00', recurrence: { kind: 'monthly', daysOfMonth: [1, 15] } }, now)
   assert.deepEqual(monthly.recurrence.daysOfMonth, [1, 15])
   assert.equal(monthly.dueAt.toISOString(), '2026-09-01T00:00:00.000Z')
@@ -478,14 +478,17 @@ test('只承接本次私聊成功保存的实际提醒时点，跨重启隔离�
   const evening = new Date('2026-12-02T19:20:00+08:00')
   const privateEvent = {message_type:'private',user_id:owner,receivedAt:base}
   const later = new Date(+evening+3600000)
-  const find = (reminders, event=privateEvent, now=base+6000) => JiangysBot.prototype.recentReminderTime.call(
-    {config,reminders,privateAllowed:id=>config.value.bot.privateAllowUsers.includes(id)},event,now)
+  const find = (reminders, event=privateEvent, now=base+6000, text='') => JiangysBot.prototype.recentReminderTime.call(
+    {config,reminders,privateAllowed:id=>config.value.bot.privateAllowUsers.includes(id)},event,now,text)
   const first = await service.add(privateEvent,{content:'去展厅整理展板',dueAt:evening})
   await service.add({user_id:owner}, {content:'后台任务',dueAt:later})
   assert.equal(find(service).time,'19:20')
   assert.equal(find(service,{...privateEvent,message_type:'group'}),undefined)
   assert.equal(find(service,{...privateEvent,user_id:'B'.repeat(32)}),undefined)
   assert.equal(find(service,privateEvent,base+11*60000),undefined)
+  const explicit = '明天同样的时间提醒我交报告'
+  assert.equal(find(service,privateEvent,base+45*60000,explicit).time,'19:20')
+  assert.equal(find(service,privateEvent,base+25*3600000,explicit),undefined)
   sender.canSendActive=false
   const restarted=create()
   await restarted.init()
@@ -505,4 +508,100 @@ test('只承接本次私聊成功保存的实际提醒时点，跨重启隔离�
   assert.equal(find(restarted),undefined)
   await restarted.add({...privateEvent,receivedAt:base+4000},{content:'资讯',dueAt:later},{job:{mode:'headlines',target:'查新闻'}})
   assert.equal(find(restarted),undefined)
+})
+
+test('工作日排期跨周末，指定多日期在末次送达后结束，月份缺失的日号不会溢出', () => {
+  const after = new Date('2026-12-04T17:30:00+08:00')
+  const workdays = parseReminder('每个工作日17:30提醒我记工时',after)
+  assert.equal(workdays.content,'记工时')
+  assert.equal(workdays.dueAt.toISOString(),'2026-12-07T09:30:00.000Z')
+  const selected = parseReminder('2026-12-09、2027-03-01 17:30提醒我记工时',after)
+  assert.deepEqual(selected.recurrence.dates,['2026-12-09','2027-03-01'])
+  const last = nextOccurrence(selected.recurrence,selected.dueAt)
+  assert.equal(last.toISOString(),'2027-03-01T09:30:00.000Z')
+  assert.equal(nextOccurrence(selected.recurrence,last),null)
+  assert.match(parseReminder('2027年2月29日和3月1日9点提醒我缴费',after).error,/日期/)
+  const monthly = parseReminder('每月29、31日9点提醒我缴费',new Date('2027-01-31T09:00:00+08:00'))
+  assert.equal(monthly.content,'缴费')
+  assert.equal(monthly.dueAt.toISOString(),'2027-03-29T01:00:00.000Z')
+})
+
+test('主题、提示词和索引一起保存，改时保留原提示词，改目标重新生成后才生效',async t => {
+  const drafts = []
+  const {service,event,owner,create,sender,messages} = await dueService(t,{
+    async draftTask(input) {
+      drafts.push(input)
+      if (input.content==='失败') throw Error('模型暂不可用')
+      return {subject:input.content,prompt:'到点后为本人处理'+input.content}
+    },
+    async compose(_facts,task) { return '收到指令。'+task.prompt },
+  })
+  const saved = await service.add(event,{content:'实验签到',dueAt:now})
+  const later = new Date(+now+3600000)
+  assert.equal(saved.subject,'实验签到')
+  assert.equal(saved.taskEmbedding.length,256)
+  const moved = await service.update(owner,saved.id,{content:saved.content,dueAt:later})
+  assert.equal(moved.prompt,saved.prompt)
+  assert.equal(drafts.length,1)
+  await assert.rejects(service.update(owner,saved.id,{content:'失败',dueAt:later}),/模型暂不可用/)
+  assert.equal(service.list()[0],moved)
+  const edited = await service.update(owner,saved.id,{content:'新实验报告',dueAt:later})
+  assert.equal(drafts.at(-1).previous.subject,saved.subject)
+  assert.notEqual(edited.taskIndexKey,saved.taskIndexKey)
+  sender.canSendActive = false
+  const reopened = create()
+  await reopened.init()
+  clearInterval(reopened.timer)
+  assert.equal(reopened.list()[0].prompt,edited.prompt)
+  sender.canSendActive = true
+  await reopened.tick(+later)
+  assert.deepEqual(messages.map(m=>m.text),['收到指令。到点后为本人处理新实验报告'])
+})
+
+test('旧提醒初次唤醒补写提示词；模型失败时不发送旧文案，恢复后根据新提示词执行',async t => {
+  let fail=true, executions=0
+  const {service,event,create,sender,messages} = await dueService(t,{
+    async draftTask({content}) {
+      if (fail) throw Error('模型暂不可用')
+      return {subject:content,prompt:'请提醒本人'+content}
+    },
+    async compose(_facts,task){ executions++; return task.prompt+'。' },
+  })
+  const old={id:'legacy',userId:event.user_id,content:'去展厅',dueAt:now.toISOString(),attempts:0,
+    prepared:{text:'旧版待发消息',dueAt:now.toISOString(),deliveryDate:'2026-08-29'}}
+  await fs.writeFile(service.file,JSON.stringify([old]))
+  sender.canSendActive=false
+  const reopened=create()
+  await reopened.init()
+  clearInterval(reopened.timer)
+  assert.equal(reopened.list()[0].taskEmbedding.length,256)
+  assert.equal(reopened.list()[0].prompt,undefined)
+  sender.canSendActive=true
+  await reopened.tick(+now)
+  assert.equal(executions,0)
+  assert.deepEqual(messages,[])
+  fail=false
+  await reopened.tick(+now+5000)
+  assert.deepEqual(messages.map(m=>m.text),['请提醒本人去展厅。'])
+  assert.equal(executions,1)
+})
+
+test('模型部分摘录时保留完整的多日期列表，星期范围可与独立日期组合', () => {
+  const full = '请把任务改成每月1号、15号和31号9点提醒'
+  const calendar = parseCalendarRule('每月1号',now,full)
+  assert.deepEqual(calendar.rule,{kind:'monthly',daysOfMonth:[1,15,31]})
+  assert.equal(calendar.phrase,'每月1号、15号和31号')
+  const weekly = parseReminder('每周一、周三到周五9点提醒我做实验',now)
+  assert.deepEqual(weekly.recurrence.weekdays,[1,3,4,5])
+  assert.equal(weekly.content,'做实验')
+  assert.deepEqual(parseCalendarRule('每周五到周一',now).rule.weekdays,[1,5,6,7])
+  assert.deepEqual(parseCalendarRule('每周一三点',now).rule.weekdays,[1])
+})
+
+test('后台编辑指定的下次执行日期为下界，跳过该日前的工作日及自选日', () => {
+  const now = new Date('2026-12-06T11:00:00+08:00')
+  const at = recurrence => reminderUpdateFromInput({content:'开工',dueAt:'2027-01-01T09:00',recurrence},now).dueAt.toISOString()
+  assert.equal(at({kind:'workdays'}),'2027-01-01T01:00:00.000Z')
+  assert.equal(at({kind:'weekly',weekdays:[1]}),'2027-01-04T01:00:00.000Z')
+  assert.equal(at({kind:'dates',dates:['2026-12-07','2027-01-03']}),'2027-01-03T01:00:00.000Z')
 })

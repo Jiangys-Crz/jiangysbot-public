@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resolveReminderWhen } from '../src/reminder-time.js'
+import { directSameTimeReminder, resolveReminderWhen } from '../src/reminder-time.js'
 import { normalizeLegacyReminderContent } from '../src/reminder-content.js'
 
 const evening = '2026-12-01T23:57:00+08:00'
@@ -236,4 +236,66 @@ test('同日追加提醒使用北京时间，跨年后次日课程日期与循�
   const weekly = resolve([item('每周五晚上十点提醒我第二天上午九点上课',at)],'每周五晚10点提醒我第二天上午九点上课').parsed
   assert.equal(weekly.content,'第二天上午九点上课')
   assert.deepEqual(weekly.recurrence.weekdays,[5])
+})
+
+test('自然对话识别工作日、多个月日和具体日期，补充时间时保留整组选日', () => {
+  const at = '2026-12-06T14:00:00+08:00'
+  for (const [when, rule, due] of [
+    ['每个工作日',{kind:'workdays'},'2026-12-07'],
+    ['每月1、15、31日',{kind:'monthly',daysOfMonth:[1,15,31]},'2026-12-15'],
+    ['12月8日、9日和1月4日',{kind:'dates',dates:['2026-12-08','2026-12-09','2027-01-04']},'2026-12-08'],
+  ]) {
+    const instruction = when+'提醒我查展厅日志'
+    assert.match(resolve([item(instruction,at)],instruction).question,/几点/)
+    const result = resolve([item(instruction,at),item('上午9点',at)],when+'9点查展厅日志').parsed
+    assert.ok(result,when)
+    assert.deepEqual(result.recurrence,{...rule,hour:9,minute:0,until:null})
+    assert.equal(result.content,'查展厅日志')
+    assert.equal(result.dueAt.toISOString(),due+'T01:00:00.000Z')
+  }
+})
+
+test('自选日从本人说的月份展开，跨年省略年份时保留下一次执行', () => {
+  const at = '2026-12-06T11:00:00+08:00'
+  for (const [when,dates,time] of [
+    ['这个月8号、20号晚上8点',['2026-12-08','2026-12-20'],'12:00'],
+    ['2026年12月28日、1月2日早上9点',['2026-12-28','2027-01-02'],'01:00'],
+    ['下个月8号、10号8点',['2027-01-08','2027-01-10'],'00:00'],
+    ['明天、后天9点',['2026-12-07','2026-12-08'],'01:00'],
+  ]) {
+    const result = resolve([item(when+'提醒我带包',at)],when+'带包').parsed
+    assert.deepEqual(result.recurrence.dates,dates)
+    assert.equal(result.content,'带包')
+    assert.equal(result.dueAt.toISOString(),dates[0]+'T'+time+':00.000Z')
+  }
+  for (const [phrase,rule] of [
+    ['每个工作日9点',{kind:'workdays'}],
+    ['每个周末9点',{kind:'weekly',weekdays:[6,7]}],
+    ['每周一三五九点',{kind:'weekly',weekdays:[1,3,5]}],
+  ]) {
+    const request = '提醒我'+phrase+'带包'
+    const result = resolve([item(request,at)],request)
+    assert.deepEqual(result.parsed?.recurrence,{...rule,hour:9,minute:0,until:null})
+  }
+  const missingMonth = item('8号、20号8点提醒我带包',at)
+  assert.match(resolve([missingMonth],'8号、20号8点带包').question,/月份/)
+  assert.deepEqual(resolve([missingMonth,item('12月',at)],'12月8号、20号8点带包').parsed.recurrence.dates,['2026-12-08','2026-12-20'])
+})
+
+test('同样的时间属于提醒钟点，明确的日历日期属于发言当天，凌晨先确认',()=>{
+  for (const text of ['明天同样的时间交报告不需要提醒我','明天同样的时间提醒我交报告；后天提醒我做实验','如果明天同样的时间交报告也提醒我',
+    '明天同样的时间提醒我那件事','明天同样的时间那件事也要提醒我','明天同样的时间提醒我每天打卡']) {
+    assert.equal(directSameTimeReminder(text),null)
+  }
+  const old='2026-12-06T23:53:00+08:00'
+  const next='2026-12-07T00:05:00+08:00'
+  const ref={dueAt:'2026-12-07T10:00:00+08:00',confirmedAt:'2026-12-06T23:08:00+08:00'}
+  const check=turns=>resolveReminderWhen(turns,'2026年5月8日 准备资料',new Date(turns.at(-1).at),ref)
+  assert.equal(check([item('明天同样的时间也提醒我借书',old)]).parsed.content,'借书')
+  assert.equal(check([item('后天相同时间也提醒我借书',old)]).parsed.dueAt.toISOString(),'2026-12-08T02:00:00.000Z')
+  const task=item('明天同样的时间，交报告也要提醒我',next)
+  assert.match(check([task]).question,/12月7日周一.*10:00.*今天.*明天/)
+  assert.equal(check([task,item('今天',next,true)]).parsed.dueAt.toISOString(),'2026-12-07T02:00:00.000Z')
+  assert.equal(check([task,item('明天',next,true)]).parsed.dueAt.toISOString(),'2026-12-08T02:00:00.000Z')
+  assert.equal(check([task,item('明天',next,true)]).parsed.content,'交报告')
 })

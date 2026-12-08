@@ -49,6 +49,32 @@ test('按北京时间查询次日课表和考试，缺少记录时明确回答�
   assert.match(service.format(exams), /明日考试 · 2026-12-03（周四）\n当前课表中暂未查到考试安排/)
 })
 
+test('泛问我的考试信息只返回尚未结束的已排期考试，仍可单独查历史或指定日期', async () => {
+  const config={value:{courses:{allowedUsers:[]}}}, logger={info(){}}
+  const store=new CourseStore(config,logger)
+  store.data.exams=[
+    {course_name:'过去',exam_time:'2026-12-01 16:10~17:40'},
+    {course_name:'刚结束',exam_time:'2026-12-07 08:00–09:00'},
+    {course_name:'进行中',exam_time:'2026-12-07 08:30~10:00'},
+    {course_name:'仅定日期',exam_time:'2026-12-07'},
+    {course_name:'下月',exam_time:'2027-01-08 13:30~15:00'},
+  ]
+  const service=new CourseService(config,logger,store)
+  const now=new Date('2026-12-07T01:00:00Z')
+  const query=text=>service.query(detectCourseQuery(text),now)
+  const names=async text=>(await query(text)).exams.map(exam=>exam.course_name)
+  assert.deepEqual(await names('我的考试信息'),['仅定日期','进行中','下月'])
+  assert.deepEqual(await names('给我讲讲我的考试安排吧'),['仅定日期','进行中','下月'])
+  assert.deepEqual(await names('查看历史考试'),['过去','刚结束'])
+  assert.deepEqual(await names('全部考试'),['过去','仅定日期','刚结束','进行中','下月'])
+  assert.deepEqual(await names('2026-12-01考试'),['过去'])
+  assert.deepEqual(await names('查一下2026年12月1日的全部考试'),['过去'])
+  assert.deepEqual(await names('2026年12月8日有历史考试吗'),[])
+  assert.deepEqual(await names('2026-12-01至2026-12-06考试'),['过去'])
+  store.data.exams.splice(1)
+  assert.match(service.format(await query('我的考试信息')),/没有查到已排期且尚未结束的考试/)
+})
+
 test('下周六/下下周周六按周几定位日期，下下周不误判成下周', () => {
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
   const [year, month, day] = today.split('-').map(Number)

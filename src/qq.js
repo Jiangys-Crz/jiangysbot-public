@@ -89,11 +89,15 @@ export function normalizeQQMessage(payload, selfId) {
     ...contentSegments(data.content, mentions),
     ...attachmentSegments(data.attachments),
   ]
+  const referencedId = !group && sceneValue(data,'ref_msg_idx')
+  const referenced = referencedId && Array.isArray(data.msg_elements) &&
+    data.msg_elements.find(item=>item?.msg_idx===referencedId && typeof item.content==='string')
   return {
     qqOfficial: true, post_type: 'message', message_type: group ? 'group' : 'private',
     self_id: selfId, user_id: id, ...(group ? { group_id: data.group_openid } : {}),
     message_id: data.id, sender: { user_id: id, nickname: name, ...(group ? { card: name } : {}) },
     message, raw_message: String(data.content || ''),
+    ...(referenced && {quotedText:referenced.content.slice(0,5000)}),
     qqReference: sceneValue(data, 'msg_idx'),
   }
 }
@@ -199,7 +203,7 @@ export class QQBotClient {
     if (this.connection) return
     const { appId, appSecret } = qqCredentials(this.config.value)
     if (!/^\d+$/.test(appId) || !appSecret) {
-      this.error = '请先填写有效的 QQ AppID 和 AppSecret'
+      this.error = '请在连接设置中扫码绑定 QQ 机器人，或填写有效的 AppID 和 AppSecret'
       return
     }
     const connection = {
@@ -275,12 +279,21 @@ export class QQBotClient {
     }
     return result.data
   }
+  async gatewayUrl(connection) {
+    const gateway = await this.openApi(connection, '/gateway', undefined, '获取网关')
+    const url = new URL(gateway?.url)
+    if (url.protocol !== 'wss:' || !url.hostname.endsWith('.qq.com') || url.username || url.password) throw new Error('QQ 官方网关地址无效')
+    return url
+  }
+  async verifyCredentials({appId, appSecret}) {
+    // Check the proposed bot without touching the running gateway or its cached token.
+    try { await this.gatewayUrl({appId, appSecret, controller:new AbortController()}) }
+    catch { throw Object.assign(new Error('腾讯网关暂未验证通过。请核对手机上授权的机器人、WebSocket 设置和网络后重试。'),{status:502}) }
+  }
   async connect(connection) {
     if (this.connection !== connection) return
     try {
-      const gateway = await this.openApi(connection, '/gateway', undefined, '获取网关')
-      const url = new URL(gateway?.url)
-      if (url.protocol !== 'wss:' || !url.hostname.endsWith('.qq.com') || url.username || url.password) throw new Error('QQ 官方网关地址无效')
+      const url = await this.gatewayUrl(connection)
       const token = await this.getToken(connection)
       if (this.connection !== connection) return
       const socket = this.openSocket(url.href)

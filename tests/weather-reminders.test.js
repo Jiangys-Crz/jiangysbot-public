@@ -8,7 +8,7 @@ import { WeatherService } from '../src/weather.js'
 
 const logger = { info() {}, warn() {} }
 const at = (time) => Date.parse(`2026-10-26T${time}:00+08:00`)
-async function fixture(t, composeNotice) {
+async function fixture(t, composeNotice = async notice => notice.facts.targetDate + '：' + notice.facts.forecast) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'jiangysbot-weather-reminders-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
   const config = { value: { bot: { enabled: true }, weather: { enabled: true, remindersEnabled: true, subscriptions: [{ userId: '12345', city: '上海', enabled: true }, { userId: '23456', city: '', enabled: true }, { userId: '34567', city: '北京', enabled: false }] } } }
@@ -26,27 +26,31 @@ test('天气每天中国时间08:00发送当天、21:30发送明天，各QQ独�
   await service.tick(at('07:59')); assert.equal(sent.length, 0)
   await service.tick(at('08:00')); assert.equal(sent.length, 2)
   assert.deepEqual(calls, ['上海', '南充'])
-  assert.match(sent[0].message, /今日天气提醒（2026-10-26）/)
+  assert.ok(sent[0].message.startsWith('2026-10-26：'))
   assert.match(sent[0].message, /2026-10-26.*晴/)
   assert.doesNotMatch(sent[0].message, /2026-10-27|大雨/)
   await service.tick(at('21:29')); assert.equal(sent.length, 2)
   await service.tick(at('21:30')); assert.equal(sent.length, 4)
-  assert.match(sent[2].message, /明日天气提醒（2026-10-27）/)
+  assert.ok(sent[2].message.startsWith('2026-10-27：'))
   assert.match(sent[2].message, /2026-10-27.*多云/)
   assert.doesNotMatch(sent[2].message, /当前：|2026-10-26.*晴/)
   await service.tick(at('21:31')); assert.equal(sent.length, 4)
 })
 
-test('订阅天气用目标城市及日期的实况组织提醒，模型失败仍送达核实的预报', async t => {
+test('订阅天气用目标城市及日期的实况组织提醒，模型恢复后只给失败的城市补发', async t => {
   const calls=[]
   const {service,sent} = await fixture(t, async notice => {
     calls.push(notice)
-    if (notice.facts.city === '南充') throw new Error('model offline')
+    if (notice.facts.city === '南充') {
+      if (calls.length === 2) throw new Error('model offline')
+      return '南充明天多云。'
+    }
     return '上海明天多云，出门可以带件薄外套。'
   })
   await service.tick(at('21:30'))
+  assert.deepEqual(sent.map(item => item.userId),['12345'])
   await service.tick(at('21:31'))
-  assert.equal(calls.length,2)
+  assert.equal(calls.length,3)
   assert.ok(calls.every(n => n.kind === 'weather' && n.facts.targetDate === '2026-10-27'))
   assert.match(calls[0].facts.forecast,/多云/)
   assert.doesNotMatch(calls[0].facts.forecast,/大雨|2026-10-25/)

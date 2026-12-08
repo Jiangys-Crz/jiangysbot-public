@@ -112,3 +112,44 @@ test('天气订阅校验、表情概率和短句范围校验失败时不保存�
   await manager.update({ vision: { apiKey: '********' } })
   assert.equal(manager.value.vision.apiKey, 'secret-test-value')
 })
+
+test('确认扫码才使用新凭据，保存失败保留原配置，并发更新只接受当前连接版本',async()=>{
+  const manager=new ConfigManager()
+  manager.save=async()=>{}
+  await manager.update({qq:{appId:'11111',appSecret:'old-test'}})
+  const original=manager.value
+  const revision=manager.qqRevision
+  const credentials={appId:'22222',appSecret:'new-test'}
+  manager.save=async()=>{ throw Error('磁盘暂不可写') }
+  await assert.rejects(manager.bindQQ(credentials,revision),/磁盘暂不可写/)
+  assert.equal(manager.value,original)
+  assert.equal(manager.qqRevision,revision)
+  let persisted
+  manager.save=async value=>{ persisted=structuredClone(value) }
+  const [updated]=await Promise.all([manager.bindQQ(credentials,revision),manager.update({bot:{name:'并发更改'}})])
+  assert.equal(updated.qq.appSecret,'********')
+  assert.equal(persisted.bot.name,'并发更改')
+  assert.deepEqual(qqCredentials(persisted,{JIANGYSBOT_QQ_APP_ID:'99999',JIANGYSBOT_QQ_APP_SECRET:'old-env'}),credentials)
+  await assert.rejects(manager.bindQQ({appId:'33333',appSecret:'wrong-test'},revision),{status:409})
+  assert.equal(manager.value.qq.appId,'22222')
+})
+
+test('已确认的扫码绑定在重新启动后仍优先于原部署的环境凭据', async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'jiangysbot-paired-config-'))
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}))
+  const script=`
+    import assert from 'node:assert/strict'
+    import {ConfigManager,qqCredentials} from ${JSON.stringify(new URL('../src/config.js',import.meta.url).href)}
+    const manager=new ConfigManager()
+    await manager.load()
+    assert.equal(qqCredentials(manager.value).appId,'32000')
+    await manager.bindQQ({appId:'42000',appSecret:'fixture-scanned'},manager.qqRevision)
+    const restarted=new ConfigManager()
+    await restarted.load()
+    assert.deepEqual(qqCredentials(restarted.value),{appId:'42000',appSecret:'fixture-scanned'})
+    assert.equal(restarted.publicValue().qq.appSecret,'********')
+  `
+  await promisify(execFile)(process.execPath,['--input-type=module','-e',script],{env:{
+    ...process.env,JIANGYSBOT_DATA_DIR:dir,JIANGYSBOT_QQ_APP_ID:'32000',JIANGYSBOT_QQ_APP_SECRET:'fixture-env',
+  }})
+})

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { generateDailyPlan, interpretPlan, vpConstraints } from '../src/dynamic-planning.js'
+import { draftTaskInstructions } from '../src/task-instructions.js'
 import { JiangysBot } from '../src/bot.js'
 import { defaults } from '../src/config.js'
 
@@ -16,6 +17,70 @@ function model(responses) {
     return JSON.stringify(responses.shift())
   } }
 }
+
+test('定时计划的工作日、每月日期和多个具体日期均需有原文依据',async () => {
+  const now=new Date('2026-12-06T10:00:00+08:00')
+  for (const [kind,evidence,fields] of [
+    ['monthly','每月1日和15日',{daysOfMonth:[1,15]}],
+    ['workdays','工作日',{}],
+    ['dates','12月7日、9日和15日',{dates:['2026-12-07','2026-12-09','2026-12-15']}],
+  ]) {
+    const slot={time:'08:30',dayOffset:0,evidence:'08:30',calendarEvidence:evidence,...fields}
+    const text=evidence+'的08:30帮我安排训练'
+    const request={action:'save',mode:'training',cadence:kind,slots:[slot]}
+    const parsed=await interpretPlan(model([request]),text,{now})
+    assert.equal(parsed.action,'save')
+    assert.deepEqual(parsed.slots,[{time:'08:30',dayOffset:0,kind,...fields}])
+    slot.calendarEvidence='每月5号'
+    assert.equal((await interpretPlan(model([request]),text,{now})).action,'clarify')
+  }
+})
+
+test('定时任务的 AI 提示词与回复分离，执行规划和整理结果都取同一份提示词',async () => {
+  const subject='社团竞赛信息', prompt='检索近期公开比赛报名信息，附上原公告。'
+  const ai={complete:async(messages,options)=>{
+    const facts=JSON.parse(messages[1].content)
+    assert.equal(options.label,'编写定时任务提示词')
+    assert.equal(facts.content,'给我搜社团比赛信息')
+    return JSON.stringify({subject,prompt})
+  }}
+  const fields=await draftTaskInstructions(ai,{content:'给我搜社团比赛信息',mode:'research'})
+  assert.deepEqual(fields,{subject,prompt})
+  for (const result of ['{}','直接提醒文本','{"subject":"A","prompt":"[CQ:at,qq=1]"}']) {
+    await assert.rejects(draftTaskInstructions({complete:async()=>result},{content:'查活动',mode:'research'}))
+  }
+  const worker=model([{focus:'核实公告',tools:[]},{message:prompt,sources:[]},{message:'活动筹备会今天举行。',sources:[]}])
+  const reply=await generateDailyPlan(worker,{}, {...fields,target:'安排今天的社团事务',mode:'general'},{targetDate:'2026-12-08'})
+  assert.deepEqual(worker.calls.map(call=>call.input.prompt),[prompt,prompt,prompt])
+  assert.equal(reply,'活动筹备会今天举行。')
+  const training={subject:'图论练习',prompt:'参考以往训练记录，安排一道适合的图论练习并说明下一步。',target:'安排图论练习',mode:'training'}
+  const echo={message:training.prompt,sources:[]}
+  await assert.rejects(generateDailyPlan(model([{tools:[]},echo,echo]),{},training,{targetDate:'2026-12-08'}),/复述执行提示词/)
+})
+
+test('到点查询待办使用本人主题检索，概览查询不附过滤词',async () => {
+  const queries=[]
+  const worker=model([{tools:[{type:'reminders',query:'报销'},{type:'reminders'}]},{message:'今天需要交报销票据。',sources:[]}])
+  await generateDailyPlan(worker,{}, {mode:'general',target:'查我的报销和其他待办'}, {
+    date:'2026-12-08',personalTools:{reminders:async query=>{queries.push(query);return ['交报销票据']}},
+  })
+  assert.deepEqual(queries,['报销',''])
+})
+
+test('定时训练仅交付经核对的 AI 正文，没有合适 VP 时由 AI 说明实际查询结果',async () => {
+  const plan={target:request,mode:'training',prompt:'按当天训练安排挑选真实场次或题目，给出简短训练计划。'}
+  const wed={date:'2026-12-02',targetDate:'2026-12-02',vpPreference:rememberedVP}
+  const vp={activity:'vp',tools:[{type:'contests',query:'ICPC'}]}
+  const source={discoverContests:async()=>[fixtureGym]}
+  const malformed={message:'原候选不可核实[3]',sources:[3]}
+  await assert.rejects(generateDailyPlan(model([vp,malformed,malformed]),source,plan,wed),/正文尚未/)
+  await assert.rejects(generateDailyPlan(model([vp,{message:'上午进行 VP，全程两小时。',sources:[1]}]),source,plan,wed),/正文尚未/)
+  assert.equal(await generateDailyPlan(model([vp,{message:'暂未找到符合下午五小时要求的场次。'}]),{discoverContests:async()=>[]},plan,wed),'暂未找到符合下午五小时要求的场次。')
+  const datesWrong={message:'周五，练习这道题。',sources:[1]}
+  await assert.rejects(generateDailyPlan(model([{activity:'problems',tools:[{type:'problems'}]},datesWrong,datesWrong]),
+    {discoverProblems:async()=>[{title:'练习题',url:'https://codeforces.com/problemset/problem/100/A'}]},plan,
+    {...wed,date:'2026-12-03',targetDate:'2026-12-03'}),/相对日期尚未核对/)
+})
 
 test('单次到点办事保留多轮要求，通知时间从真实原话换算为北京时间', async () => {
   const now = new Date('2026-12-01T22:00:00+08:00')

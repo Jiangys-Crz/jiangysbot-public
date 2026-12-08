@@ -1,3 +1,5 @@
+import { repeatLabel } from './task-dates.js'
+
 export function installFeatureConsole({ $, $$, api, notice, escapeHtml, loadCourses }) {
   $('[data-path="bot.maxSentenceLength"]').max = '60'
   $('[data-path="bot.maxSentenceLength"]').parentElement.firstChild.textContent = '每句最大字数（默认 15 字）'
@@ -142,7 +144,7 @@ export function installResearchConsole({ $, $$, api, escapeHtml, go, titles, qqD
     }
   }
 
-  const planModes = { training: '算法训练', headlines: '新闻资讯', research: '资料检索', general: '日常安排' }
+  const planModes = { training: '算法训练', headlines: '新闻资讯', research: '资料检索', general: '个人计划' }
   const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
   const modeField = $('#trainingPlanMode')
   const slotFields = $('#trainingPlanSlots')
@@ -155,19 +157,31 @@ export function installResearchConsole({ $, $$, api, escapeHtml, go, titles, qqD
   }
 
   function slotLabel(slot) {
-    const when = slot.weekdays?.length && slot.weekdays.length < 7 ? slot.weekdays.map(day => days[day - 1]).join('、') : '每天'
-    return `${when} ${slot.time} 发送${slot.dayOffset === 1 ? '次日' : '当天'}内容`
+    return `${repeatLabel(slot)} ${slot.time} 发送${slot.dayOffset === 1 ? '次日' : '当天'}内容`
   }
 
-  function addSlot({ time, dayOffset = 0, weekdays }) {
+  function addSlot({ time, dayOffset = 0, weekdays, kind, daysOfMonth, dates }) {
     const row = document.createElement('div')
     row.className = 'form-grid training-plan'
     row.innerHTML = `<label>发送时间（北京时间）<input type="time" name="slotTime" value="${escapeHtml(time)}" required></label>
       <label>计划日期<select name="dayOffset"><option value="0">发送当天</option><option value="1">发送次日</option></select></label>
+      <label>重复方式<select name="kind"><option value="daily">每天</option><option value="weekly">每周指定日期</option><option value="monthly">每月指定日期</option><option value="workdays">工作日（周一至周五）</option><option value="dates">自选日期</option></select></label>
       <fieldset class="reminder-weekdays"><legend>发送日</legend>${days.map((day, i) => `<label><input type="checkbox" name="weekday" value="${i + 1}" ${!weekdays?.length || weekdays.includes(i + 1) ? 'checked' : ''}>${day}</label>`).join('')}</fieldset>
+      <label data-month-days>每月几日<input name="monthDays" placeholder="例如 1,15"></label>
+      <task-dates class="full"></task-dates>
       <div><button type="button" class="ghost" data-remove-slot>移除此时段</button></div>`
     row.querySelector('[name="dayOffset"]').value = String(dayOffset)
     slotFields.append(row)
+    const repeat = row.querySelector('[name="kind"]')
+    repeat.value = kind || (weekdays?.length && weekdays.length < 7 ? 'weekly' : 'daily')
+    row.querySelector('[name="monthDays"]').value = (daysOfMonth || []).join(', ')
+    row.querySelector('task-dates').values = dates || []
+    repeat.onchange = () => {
+      row.querySelector('fieldset').hidden = repeat.value !== 'weekly'
+      row.querySelector('[data-month-days]').hidden = repeat.value !== 'monthly'
+      row.querySelector('task-dates').hidden = repeat.value !== 'dates'
+    }
+    repeat.onchange()
   }
 
   function syncPlanControls() {
@@ -198,12 +212,13 @@ export function installResearchConsole({ $, $$, api, escapeHtml, go, titles, qqD
     trainingList.innerHTML = trainingPlans.map((plan) => {
       const mode = plan.mode || 'training'
       return `<article class="training-plan" data-mode="${escapeHtml(mode)}" data-user="${escapeHtml(plan.userId)}" data-task-id="${escapeHtml(plan.taskId || '')}">
-        <div class="training-plan-head"><div><h4>${escapeHtml(planModes[mode] || mode)} · ${escapeHtml(qqDirectory.label('private',plan.userId))}${plan.paused ? '（已暂停）' : ''}</h4>
+        <div class="training-plan-head"><div><h4>${escapeHtml((mode === 'general' && plan.planTopic) || planModes[mode] || mode)} · ${escapeHtml(qqDirectory.label('private',plan.userId))}${plan.paused ? '（已暂停）' : ''}</h4>
           ${slotsOf(plan).map(slot => `<p>${escapeHtml(slotLabel(slot))}</p>`).join('')}
           ${plan.pausedVpWeekdays?.length ? `<p>已暂停${plan.pausedVpWeekdays.map(day => days[day - 1]).join('、')}的 VP 提醒</p>` : ''}
           ${recipients.has(plan.userId) ? '' : '<p>接收者需重新私聊机器人后才能编辑。</p>'}</div>
           <div class="table-actions">${recipients.has(plan.userId) ? '<button type="button" class="ghost" data-plan-action="edit">编辑</button>' : ''}<button type="button" class="ghost" data-plan-action="stop">取消计划</button></div>
-        </div><span class="training-plan-target">${escapeHtml(plan.target)}</span>
+        </div><span class="training-plan-target">${escapeHtml(plan.subject || plan.target)}</span>
+        ${plan.prompt ? '<details><summary>执行提示词</summary>' + escapeHtml(plan.prompt) + '</details>' : ''}
       </article>`
     }).join('') || '<p class="field-help">暂无定时计划。</p>'
     fillTrainingPlan()
@@ -260,10 +275,14 @@ export function installResearchConsole({ $, $$, api, escapeHtml, go, titles, qqD
     const target = $('#trainingPlanTarget').value.trim()
     if (!target) { trainingFeedback.textContent = '请输入要交给 AI 的任务。'; return }
     const slots = [...slotFields.children].map(row => {
-      const weekdays = $$('[name="weekday"]:checked', row).map(input => Number(input.value))
-      return { time: row.querySelector('[name="slotTime"]').value, dayOffset: Number(row.querySelector('[name="dayOffset"]').value), weekdays }
+      const kind = row.querySelector('[name="kind"]').value
+      const slot = {kind, time: row.querySelector('[name="slotTime"]').value, dayOffset: Number(row.querySelector('[name="dayOffset"]').value)}
+      if (kind === 'weekly') slot.weekdays = $$('[name="weekday"]:checked', row).map(input => Number(input.value))
+      if (kind === 'monthly') slot.daysOfMonth = row.querySelector('[name="monthDays"]').value.trim().split(/[,，、\s]+/).map(Number)
+      if (kind === 'dates') slot.dates = row.querySelector('task-dates').values
+      return slot
     })
-    if (slots.some(slot => !slot.weekdays.length)) { trainingFeedback.textContent = '每个时段至少选择一个发送日。'; return }
+    if (slots.some(slot => (slot.kind === 'weekly' && !slot.weekdays.length) || (slot.kind === 'dates' && !slot.dates.length))) { trainingFeedback.textContent = '请为每个时段至少选择一个发送日。'; return }
     const mode = modeField.value
     const plan = { target, mode, slots }
     if (mode === 'training') {

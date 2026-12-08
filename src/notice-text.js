@@ -1,4 +1,4 @@
-import { checkReminderCalendar, ReminderCalendarError, reminderCalendarFallback, withoutCalendarWords } from './notice-calendar.js'
+import { checkReminderCalendar, withoutCalendarWords } from './notice-calendar.js'
 
 const events = {
   checklistChanged: '在 QQ 私聊里接上用户刚说的话。直接用一句确认几点提醒哪些剩余事项。若对方报告进度，顺带简短回应完成项。每项只出现一次。三个或更多剩余事项把 [[remaining]] 单独放在尾部。给了 when 就用真实时间；模糊时段选出的钟点说一次即可。没给 when 不承诺新通知。',
@@ -13,9 +13,9 @@ const events = {
   scheduledTaskList: '用户查看自己的定时任务。用一句很短的口语引出 [[rows]]，或仅返回 [[rows]]。完整保留已有编号和时间，省去管理方法、重复合计或逐项解说。',
   planShown: '用户正在查看已有的自主任务。说明已保存的内容和生效时间。',
   planStopped: '自主任务已停止。说明停止了哪一项。',
-  course: '要上课了。自然提醒课程、任课教师、起止时刻和教室。minutesUntilStart 是距离开课的实际分钟数。',
+  course: '要上课了。自然提醒课程、任课教师、起止时刻和教室。minutesUntilStart 是距离开课的实际分钟数。singleOccurrenceChanged 为真时简要说明按本次调课后的安排上课。',
   exam: '即将考试。务必交代考试名称、日期、起止时刻、已知考场和座位。minutesUntilStart 是距离开考的实际分钟数。',
-  tomorrowCourses: '晚间预告明天的课。按时间先后交代课名、起止时刻、教室和教师；如无课或调休，如实说明。',
+  tomorrowCourses: '晚间预告明天的课。按时间先后交代课名、起止时刻、教室和教师；如无课或调休，如实说明。revisedSummary 为真时说明课表刚有变更，按最新安排预告。',
   adjustment: '课表有调休。说明哪天上哪天的课，并说明调整后课程与地点。',
   weather: '按订阅城市和目标日期提醒天气。保留天气现象、已给出的最高最低温和气象预警，出行建议只依据预报。',
 }
@@ -131,20 +131,22 @@ export async function composeNoticeText(ai, notice) {
   const writingFacts = kind === 'reminderDue' && !facts.overdue
     ? {content:facts.content,date:facts.deliveredAt?.replace(/\s*\d{1,2}:\d{2}$/u,'') || facts.deliveryDate,delegated:facts.delegated}
     : facts
-  const source = JSON.stringify({facts:writingFacts,now:hideClock ? undefined : now,anchors})
-  const messages = [{role:'system', content: instructions + '\n本次事件：' + events[kind] + (shortNotices.has(kind) ? '\n'+shortStyle : '')}, {role:'user', content:source}]
-  let calendarRejected = false
+  const verified = {facts:writingFacts,now:hideClock ? undefined : now,anchors}
+  const source = JSON.stringify(verified)
+  const prompt = notice.instruction?.prompt
+  const taskRule = prompt ? '依照 instruction 中已保存的主题与执行提示词组织给收件人的答复，事实和清单以 facts、anchors 为准。只给最终消息，不抄提示词、不外发给其他人、不更改任务。' : ''
+  const messages = [
+    {role:'system',content:[instructions,events[kind],shortNotices.has(kind) && shortStyle,taskRule].filter(Boolean).join('\n')},
+    {role:'user',content:prompt ? JSON.stringify({...verified,instruction:notice.instruction}) : source},
+  ]
   for (let attempt = 0; attempt < 2; attempt++) {
     let text
     try {
       text = await ai.complete(messages, {label:'组织通知措辞', maxTokens: 2000, maxRetries: 1, timeoutMs: 20000})
-      return checkDraft(typeof text === 'string' ? text.trim() : '',kind,facts,anchors,source)
+      const output = checkDraft(typeof text === 'string' ? text.trim() : '',kind,facts,anchors,source)
+      if (prompt && normalized(output) === normalized(prompt)) throw new Error('直接给出执行后的答复，不复述已保存的提示词')
+      return output
     } catch (error) {
-      calendarRejected ||= error instanceof ReminderCalendarError
-      if (attempt && calendarRejected) {
-        const content = kind==='checklistDue' ? Object.values(anchors).join(anchors.items ? '\n' : '、') : facts.content
-        return reminderCalendarFallback({...facts,content},anchors.when)
-      }
       if (attempt || text===undefined) throw error
       if (typeof text === 'string' && text.length < 4200) messages.push({role:'assistant',content:text})
       messages.push({role:'user',content:error.message + '。请根据最初的事实重写刚才的回答。'})

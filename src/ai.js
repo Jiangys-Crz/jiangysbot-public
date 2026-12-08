@@ -74,8 +74,9 @@ export class AIService {
     const history = cfg.memory.channelContext ? this.store.getContext(event) : []
     // A greeting starts a fresh social turn. A short reaction needs only the
     // immediately preceding exchange to explain a possible misunderstanding.
-    const context = options.socialTurn==='greeting' ? [] : options.socialTurn==='reaction' ? history.slice(-4) : history
-    const socialCue = options.socialTurn==='greeting' ? '\n本句单纯打招呼，像平常聊天一样简短回应。' :
+    const context = ['greeting','acknowledgement'].includes(options.socialTurn) ? [] : options.socialTurn==='reaction' ? history.slice(-4) : history
+    const socialCue = options.socialTurn==='acknowledgement' ? '\n用户仅表示收到或感谢。自然简短地回应即可，不追问任务、不声称执行了任何操作。' :
+      options.socialTurn==='greeting' ? '\n本句单纯打招呼，像平常聊天一样简短回应。' :
       options.socialTurn==='reaction' ? '\n用户在回应刚才的话。按最近一句的意思简短说明；如果你把问候误会成了委托，直接纠正误会并回应问候。不要主动追问计划或定时安排。' : ''
     const isGroup = event.message_type === 'group'
     if (isGroup) {

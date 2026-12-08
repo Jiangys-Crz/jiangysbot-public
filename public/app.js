@@ -1,6 +1,9 @@
 const state = { config: null, status: null, logs: [], users: [], selectedUsers: new Set(), courses: null, knowledgeBase: null, reminders: [], scheduledTasks: [], editingReminderId: null, editingScheduledTaskId: null, level: 'all' }
 import { installFeatureConsole, installResearchConsole } from './feature-console.js'
+import { repeatLabel } from './task-dates.js'
 import { QQDirectory } from './qq-directory.js'
+import { installQQPairing, manualQQPatch } from './qq-pairing.js'
+import { installCourseImageImport } from './course-image-console.js'
 const qqDirectory = new QQDirectory()
 let qqTargets = null
 const LOG_IDLE_RETURN_MS = 15000
@@ -22,7 +25,7 @@ async function api(path, options = {}) {
   const response = await fetch(`/api${path}`, { ...options, method, headers })
   const data = await response.json().catch(() => ({}))
   if (response.status === 401 && !AUTH_PATHS.has(path)) { showLoginScreen('登录状态已过期，请重新登录'); throw new Error(data.error || '请先登录管理后台') }
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+  if (!response.ok) throw Object.assign(new Error(data.error || `HTTP ${response.status}`),{status:response.status})
   return data
 }
 function confirmAction(message) {
@@ -44,7 +47,9 @@ function setMenuOpen(open) {
 function showScreen(which) { $('#authScreen').hidden = which !== 'auth'; $('#consoleShell').hidden = which !== 'console' }
 function authError(message) { const box = $('#authError'); box.textContent = message || ''; box.hidden = !message }
 function showLoginScreen(message) {
-  stopEvents(); csrfToken = ''; qqTargetsRequest?.controller.abort(); qqTargetsRequest = null; qqTargets = null; qqDirectory.replace({})
+  courseImageImport.discard()
+  qqPairing.discard()
+  stopEvents(); csrfToken = ''; clearQQDirectory()
   if ($('#confirmDialog').open) $('#confirmDialog').close('cancel')
   setMenuOpen(false)
   $('#authSubmit').disabled = false
@@ -198,7 +203,15 @@ function fillConfig() {
   $$('[data-list-editor]').forEach((editor) => renderListEditor(editor, get(state.config, editor.dataset.path)))
   refreshIdentityInputs()
 }
-function collectConfig() { const result = {}; $$('[data-path]:not([data-list-editor])').forEach((input) => set(result, input.dataset.path, valueOf(input))); $$('[data-list-editor]').forEach((editor) => set(result, editor.dataset.path, listEditorValues(editor))); return result }
+function collectConfig() {
+  const result = {}
+  $$('[data-path]:not([data-list-editor])').forEach(input=>set(result,input.dataset.path,valueOf(input)))
+  $$('[data-list-editor]').forEach(editor=>set(result,editor.dataset.path,listEditorValues(editor)))
+  const qq = manualQQPatch(result.qq,state.config?.qq?.appId)
+  if (qq) result.qq = qq
+  else delete result.qq
+  return result
+}
 
 async function load() {
   try { const [config, status, logs] = await Promise.all([api('/config'), api('/status'), api('/logs?limit=500')]); state.config = config; state.status = status; state.logs = logs; fillConfig(); renderStatus(); renderLogs() } catch (error) { notice(error.message, true) }
@@ -305,12 +318,21 @@ function go(page, filters) {
   if (page === 'logs') requestAnimationFrame(() => { $('#logList').scrollTop = $('#logList').scrollHeight })
 }
 
+function clearQQDirectory() {
+  qqTargetsRequest?.controller.abort()
+  qqTargetsRequest = null
+  qqTargets = null
+  qqDirectory.replace({})
+  renderQQTargets({})
+  refreshIdentityInputs()
+}
+
 function ensureDirectory(fresh = false) {
   if (qqTargetsRequest) return qqTargetsRequest.promise
   if (qqTargets && !fresh) return Promise.resolve(qqTargets)
   const controller = new AbortController()
   const promise = api('/qq/targets', {signal:controller.signal}).then(targets => {
-    if (controller.signal.aborted) throw new Error('目录加载已取消')
+    controller.signal.throwIfAborted()
     qqDirectory.replace(targets)
     qqTargets = targets
     refreshIdentityInputs()
@@ -341,8 +363,8 @@ async function loadQQTargets() {
   const button = $('#loadQQTargets')
   button.disabled = true
   try { renderQQTargets(await ensureDirectory(true)) }
-  catch(error) { if (csrfToken) notice(error.message,true) }
-  finally { button.disabled = false }
+  catch(error) { if (csrfToken && error.name !== 'AbortError') notice(error.message,true) }
+  finally { if (!qqTargetsRequest) button.disabled = false }
 }
 async function saveTargetName(event) {
   const form = event.target.closest('.qq-name-form')
@@ -356,7 +378,7 @@ async function saveTargetName(event) {
       method:'PUT',body:JSON.stringify({name:form.elements.name.value.trim(),...(type === 'member' && {groupId:group})}),
     })
     await qqTargetsRequest?.promise.catch(() => {})
-    if (!qqTargets) return
+    if (!qqTargets || !form.isConnected) return
     const rows = qqTargets[type === 'member' ? 'members' : type]
     const index = rows.findIndex(row => row.id === saved.id && (type !== 'member' || row.groupId === group))
     if (index === -1) { await loadQQTargets(); return }
@@ -454,56 +476,56 @@ function shanghaiInputDate(value, includeTime = true) {
 function reminderScheduleLabel(task) {
   const recurrence = task.recurrence; if (!recurrence?.kind) return '单次提醒'
   const time = `${String(recurrence.hour).padStart(2, '0')}:${String(recurrence.minute).padStart(2, '0')}`
-  let label
-  if (recurrence.kind === 'daily') label = `每天 ${time}`
-  else if (recurrence.kind === 'weekly') label = `每周 ${(recurrence.weekdays || []).map((day) => `周${'一二三四五六日'[Number(day) - 1]}`).join('、')} ${time}`
-  else {
-    const days = (recurrence.daysOfMonth || (recurrence.dayOfMonth ? [recurrence.dayOfMonth] : []))
-    label = `每月 ${days.map((day) => `${day}日`).join('、')} ${time}`
-  }
+  const label = repeatLabel(recurrence) + ' ' + time
   return `${label}${recurrence.until ? ` · 截止 ${shanghaiInputDate(recurrence.until, false)}` : ''}`
+}
+function taskDescription(task) {
+  const title = escapeHtml(task.subject || task.content || '图片消息')
+  return title + (task.prompt ? '<details><summary>执行提示词</summary>' + escapeHtml(task.prompt) + '</details>' : '')
 }
 function reminderMonthDays(recurrence) { return [...new Set((recurrence.daysOfMonth || (recurrence.dayOfMonth ? [recurrence.dayOfMonth] : [])).map(Number))].filter((day) => Number.isInteger(day) && day >= 1 && day <= 31).sort((a, b) => a - b) }
 function toggleReminderCycleFields() {
   const cycle = $('#reminderCycle').value; $('#reminderWeekdays').hidden = cycle !== 'weekly'; $('#reminderMonthDayLabel').hidden = cycle !== 'monthly'; $('#reminderUntilLabel').hidden = !cycle
   $('#reminderMonthDay').required = cycle === 'monthly'
+  $('#reminderDates').hidden = cycle !== 'dates'
 }
 function openReminderEditor(task) {
   state.editingReminderId = task.id; $('#reminderContent').value = task.content || ''; $('#reminderDueAt').value = shanghaiInputDate(task.dueAt)
-  const recurrence = task.recurrence || {}; $('#reminderCycle').value = recurrence.kind || ''; $$('#reminderWeekdays input').forEach((input) => { input.checked = (recurrence.weekdays || []).map(Number).includes(Number(input.value)) }); $('#reminderMonthDay').value = recurrence.kind === 'monthly' ? reminderMonthDays(recurrence).join(', ') : ''; $('#reminderUntil').value = recurrence.until ? shanghaiInputDate(recurrence.until, false) : ''; toggleReminderCycleFields(); $('#reminderEditor').hidden = false; $('#reminderEditor').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  const recurrence = task.recurrence || {}; $('#reminderCycle').value = recurrence.kind || ''; $('#reminderDates').values = recurrence.dates || []; $$('#reminderWeekdays input').forEach((input) => { input.checked = (recurrence.weekdays || []).map(Number).includes(Number(input.value)) }); $('#reminderMonthDay').value = recurrence.kind === 'monthly' ? reminderMonthDays(recurrence).join(', ') : ''; $('#reminderUntil').value = recurrence.until ? shanghaiInputDate(recurrence.until, false) : ''; toggleReminderCycleFields(); $('#reminderEditor').hidden = false; $('#reminderEditor').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
 }
 function closeReminderEditor() { state.editingReminderId = null; $('#reminderForm').reset(); $('#reminderEditor').hidden = true; toggleReminderCycleFields() }
 async function loadReminders() {
   try {
     state.reminders = await withDirectory('/reminders'); const items = state.reminders
-    $('#reminderList').innerHTML = items.map((t) => `<div class="table-row reminder-row"><strong>${escapeHtml(qqDirectory.name('private',t.userId,'',t.username))}<br><span>${escapeHtml(t.userId)}</span></strong><span>${escapeHtml(reminderScheduleLabel(t))}<br><small>下次：${escapeHtml(new Date(t.dueAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }))}</small></span><span>${escapeHtml(t.content)}</span><div class="table-actions"><button class="ghost edit-reminder" data-id="${escapeHtml(t.id)}">编辑</button><button class="ghost delete-reminder" data-id="${escapeHtml(t.id)}">取消</button></div></div>`).join('') || '<div class="empty">没有待发提醒</div>'
+    $('#reminderList').innerHTML = items.map((t) => `<div class="table-row reminder-row"><strong>${escapeHtml(qqDirectory.name('private',t.userId,'',t.username))}<br><span>${escapeHtml(t.userId)}</span></strong><span>${escapeHtml(reminderScheduleLabel(t))}<br><small>下次：${escapeHtml(new Date(t.dueAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }))}</small></span><span>${taskDescription(t)}</span><div class="table-actions"><button class="ghost edit-reminder" data-id="${escapeHtml(t.id)}">编辑</button><button class="ghost delete-reminder" data-id="${escapeHtml(t.id)}">取消</button></div></div>`).join('') || '<div class="empty">没有待发提醒</div>'
     $$('.edit-reminder').forEach((button) => { button.onclick = () => { const task = state.reminders.find((item) => item.id === button.dataset.id); if (task) openReminderEditor(task) } })
     $$('.delete-reminder').forEach((button) => { button.onclick = async () => { if (!await confirmAction('确定取消这条提醒吗？')) return; try { await api(`/reminders/${button.dataset.id}`, { method: 'DELETE' }); if (state.editingReminderId === button.dataset.id) closeReminderEditor(); await loadReminders(); notice('提醒已取消') } catch (error) { notice(error.message, true) } } })
   } catch (error) { notice(error.message, true) }
 }
 function installScheduledTaskConsole() {
   const page = $('#page-features')
-  page.insertAdjacentHTML('beforeend', `<div class="grid two scheduled-task-grid"><article class="card form-card"><div class="card-head"><div><h3>定时发送任务</h3><p>从「连接设置」复制私聊或群聊 OpenID。</p></div></div><form id="scheduledTaskForm"><div class="form-grid"><label>发送对象<select id="scheduledTaskTargetType"><option value="private">私聊用户</option><option value="group">指定群聊</option></select></label><label id="scheduledTaskTargetLabel">用户 OpenID<input id="scheduledTaskTargetId" pattern="[A-Fa-f0-9]{32}" title="请输入从连接设置复制的 32 位 OpenID" autocomplete="off" spellcheck="false" required></label><label class="full">消息内容（可留空）<textarea id="scheduledTaskContent" rows="3" placeholder="至少填写消息内容或添加一张图片"></textarea></label><label class="full">图片链接（每行一张，可留空）<textarea id="scheduledTaskImages" rows="3" placeholder="https://example.com/image.png"></textarea></label><label>或从本机选择图片<input id="scheduledTaskFiles" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple></label><label>下次发送时间<input id="scheduledTaskDueAt" type="datetime-local" required></label><label>循环周期<select id="scheduledTaskCycle"><option value="">仅一次</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option></select></label><fieldset class="full reminder-weekdays" id="scheduledTaskWeekdays" hidden><legend>每周发送日</legend><label><input type="checkbox" value="1">周一</label><label><input type="checkbox" value="2">周二</label><label><input type="checkbox" value="3">周三</label><label><input type="checkbox" value="4">周四</label><label><input type="checkbox" value="5">周五</label><label><input type="checkbox" value="6">周六</label><label><input type="checkbox" value="7">周日</label></fieldset><label id="scheduledTaskMonthDayLabel" hidden>每月几日（1~31，多个用逗号分隔）<input id="scheduledTaskMonthDay" type="text" placeholder="如 1,15" inputmode="numeric"></label><label id="scheduledTaskUntilLabel" hidden>循环截止日期（包含当日）<input id="scheduledTaskUntil" type="date"></label></div><div class="actions"><button class="primary" type="submit" id="scheduledTaskSubmit">创建定时任务</button><button class="ghost" type="button" id="cancelScheduledTaskEdit" hidden>取消编辑</button></div></form></article><article class="card"><div class="card-head"><div><h3>待发送定时任务</h3><p>主动发送受 QQ 平台的可达性、接收设置和频率限制。</p></div><button class="ghost" id="loadScheduledTasks">刷新</button></div><div id="scheduledTaskList" class="table"></div></article></div>`)
+  page.insertAdjacentHTML('beforeend', `<div class="grid two scheduled-task-grid"><article class="card form-card"><div class="card-head"><div><h3>定时发送任务</h3><p>从「连接设置」复制私聊或群聊 OpenID。</p></div></div><form id="scheduledTaskForm"><div class="form-grid"><label>发送对象<select id="scheduledTaskTargetType"><option value="private">私聊用户</option><option value="group">指定群聊</option></select></label><label id="scheduledTaskTargetLabel">用户 OpenID<input id="scheduledTaskTargetId" pattern="[A-Fa-f0-9]{32}" title="请输入从连接设置复制的 32 位 OpenID" autocomplete="off" spellcheck="false" required></label><label class="full">消息内容（可留空）<textarea id="scheduledTaskContent" rows="3" placeholder="至少填写消息内容或添加一张图片"></textarea></label><label class="full">图片链接（每行一张，可留空）<textarea id="scheduledTaskImages" rows="3" placeholder="https://example.com/image.png"></textarea></label><label>或从本机选择图片<input id="scheduledTaskFiles" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple></label><label>下次发送时间<input id="scheduledTaskDueAt" type="datetime-local" required></label><label>循环周期<select id="scheduledTaskCycle"><option value="">仅一次</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="workdays">工作日（周一至周五）</option><option value="dates">自选日期</option></select></label><fieldset class="full reminder-weekdays" id="scheduledTaskWeekdays" hidden><legend>每周发送日</legend><label><input type="checkbox" value="1">周一</label><label><input type="checkbox" value="2">周二</label><label><input type="checkbox" value="3">周三</label><label><input type="checkbox" value="4">周四</label><label><input type="checkbox" value="5">周五</label><label><input type="checkbox" value="6">周六</label><label><input type="checkbox" value="7">周日</label></fieldset><label id="scheduledTaskMonthDayLabel" hidden>每月几日（1~31，多个用逗号分隔）<input id="scheduledTaskMonthDay" type="text" placeholder="如 1,15" inputmode="numeric"></label><task-dates class="full" id="scheduledTaskDates" hidden></task-dates><label id="scheduledTaskUntilLabel" hidden>循环截止日期（包含当日）<input id="scheduledTaskUntil" type="date"></label></div><div class="actions"><button class="primary" type="submit" id="scheduledTaskSubmit">创建定时任务</button><button class="ghost" type="button" id="cancelScheduledTaskEdit" hidden>取消编辑</button></div></form></article><article class="card"><div class="card-head"><div><h3>待发送定时任务</h3><p>主动发送受 QQ 平台的可达性、接收设置和频率限制。</p></div><button class="ghost" id="loadScheduledTasks">刷新</button></div><div id="scheduledTaskList" class="table"></div></article></div>`)
 }
 function toggleScheduledTaskCycleFields() {
   const cycle = $('#scheduledTaskCycle').value
   $('#scheduledTaskWeekdays').hidden = cycle !== 'weekly'; $('#scheduledTaskMonthDayLabel').hidden = cycle !== 'monthly'; $('#scheduledTaskUntilLabel').hidden = !cycle
   $('#scheduledTaskMonthDay').required = cycle === 'monthly'
+  $('#scheduledTaskDates').hidden = cycle !== 'dates'
 }
 function scheduledTaskTargetLabel() { updateIdentityInput($('#scheduledTaskTargetId')); $('#scheduledTaskTargetLabel').firstChild.textContent = $('#scheduledTaskTargetType').value === 'group' ? '群 OpenID' : '用户 OpenID' }
 function taskImages(task) { return (task.images || []).join('\n') }
 function openScheduledTaskEditor(task) {
   state.editingScheduledTaskId = task.id; $('#scheduledTaskTargetType').value = task.target?.type || 'private'; scheduledTaskTargetLabel(); $('#scheduledTaskTargetId').value = task.target?.id || ''; updateIdentityInput($('#scheduledTaskTargetId')); $('#scheduledTaskContent').value = task.content || ''; $('#scheduledTaskImages').value = taskImages(task); $('#scheduledTaskFiles').value = ''; $('#scheduledTaskDueAt').value = shanghaiInputDate(task.dueAt)
-  const recurrence = task.recurrence || {}; $('#scheduledTaskCycle').value = recurrence.kind || ''; $$('#scheduledTaskWeekdays input').forEach((input) => { input.checked = (recurrence.weekdays || []).map(Number).includes(Number(input.value)) }); $('#scheduledTaskMonthDay').value = recurrence.kind === 'monthly' ? reminderMonthDays(recurrence).join(', ') : ''; $('#scheduledTaskUntil').value = recurrence.until ? shanghaiInputDate(recurrence.until, false) : ''; toggleScheduledTaskCycleFields(); $('#scheduledTaskSubmit').textContent = '保存修改'; $('#cancelScheduledTaskEdit').hidden = false; $('#scheduledTaskForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  const recurrence = task.recurrence || {}; $('#scheduledTaskCycle').value = recurrence.kind || ''; $('#scheduledTaskDates').values = recurrence.dates || []; $$('#scheduledTaskWeekdays input').forEach((input) => { input.checked = (recurrence.weekdays || []).map(Number).includes(Number(input.value)) }); $('#scheduledTaskMonthDay').value = recurrence.kind === 'monthly' ? reminderMonthDays(recurrence).join(', ') : ''; $('#scheduledTaskUntil').value = recurrence.until ? shanghaiInputDate(recurrence.until, false) : ''; toggleScheduledTaskCycleFields(); $('#scheduledTaskSubmit').textContent = '保存修改'; $('#cancelScheduledTaskEdit').hidden = false; $('#scheduledTaskForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
 }
 function closeScheduledTaskEditor() {
-  state.editingScheduledTaskId = null; $('#scheduledTaskForm').reset(); $('#scheduledTaskSubmit').textContent = '创建定时任务'; $('#cancelScheduledTaskEdit').hidden = true; scheduledTaskTargetLabel(); toggleScheduledTaskCycleFields()
+  state.editingScheduledTaskId = null; $('#scheduledTaskForm').reset(); $('#scheduledTaskDates').values = []; $('#scheduledTaskSubmit').textContent = '创建定时任务'; $('#cancelScheduledTaskEdit').hidden = true; scheduledTaskTargetLabel(); toggleScheduledTaskCycleFields()
 }
 function scheduledTaskScheduleLabel(task) { return `${task.target?.type === 'group' ? '群聊' : '私聊'} ${qqDirectory.label(task.target?.type,task.target?.id || '—')} · ${reminderScheduleLabel(task)}` }
 async function loadScheduledTasks() {
   try {
     state.scheduledTasks = await withDirectory('/scheduled-tasks')
-    $('#scheduledTaskList').innerHTML = state.scheduledTasks.map((task) => `<div class="table-row scheduled-task-row"><strong>${escapeHtml(scheduledTaskScheduleLabel(task))}<br><small>下次：${escapeHtml(new Date(task.dueAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }))}</small></strong><span>${escapeHtml(task.content || '（仅图片）')}${task.images?.length ? `<br><small>含 ${task.images.length} 张图片</small>` : ''}</span><div class="table-actions"><button class="ghost edit-scheduled-task" data-id="${escapeHtml(task.id)}">编辑</button><button class="ghost delete-scheduled-task" data-id="${escapeHtml(task.id)}">删除</button></div></div>`).join('') || '<div class="empty">没有待发送定时任务</div>'
+    $('#scheduledTaskList').innerHTML = state.scheduledTasks.map((task) => `<div class="table-row scheduled-task-row"><strong>${escapeHtml(scheduledTaskScheduleLabel(task))}<br><small>下次：${escapeHtml(new Date(task.dueAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }))}</small></strong><span>${taskDescription(task)}${task.images?.length ? `<br><small>含 ${task.images.length} 张图片</small>` : ''}</span><div class="table-actions"><button class="ghost edit-scheduled-task" data-id="${escapeHtml(task.id)}">编辑</button><button class="ghost delete-scheduled-task" data-id="${escapeHtml(task.id)}">删除</button></div></div>`).join('') || '<div class="empty">没有待发送定时任务</div>'
     $$('.edit-scheduled-task').forEach((button) => { button.onclick = () => { const task = state.scheduledTasks.find((item) => item.id === button.dataset.id); if (task) openScheduledTaskEditor(task) } })
     $$('.delete-scheduled-task').forEach((button) => { button.onclick = async () => { if (!await confirmAction('确定删除这条定时任务吗？')) return; try { await api(`/scheduled-tasks/${button.dataset.id}`, { method: 'DELETE' }); if (state.editingScheduledTaskId === button.dataset.id) closeScheduledTaskEditor(); await loadScheduledTasks(); notice('定时任务已删除') } catch (error) { notice(error.message, true) } } })
   } catch (error) { notice(error.message, true) }
@@ -516,7 +538,8 @@ function readTaskImage(file) {
 async function scheduledTaskPayload() {
   const kind = $('#scheduledTaskCycle').value; const recurrence = kind ? { kind, until: $('#scheduledTaskUntil').value } : null
   if (kind === 'weekly') recurrence.weekdays = $$('#scheduledTaskWeekdays input:checked').map((input) => Number(input.value))
-  if (kind === 'monthly') recurrence.daysOfMonth = $('#scheduledTaskMonthDay').value.split(/[,，、\s]+/).map((value) => Number(value.trim())).filter((day) => Number.isInteger(day) && day >= 1 && day <= 31)
+  if (kind === 'dates') recurrence.dates = $('#scheduledTaskDates').values
+  if (kind === 'monthly') recurrence.daysOfMonth = $('#scheduledTaskMonthDay').value.trim().split(/[,，、\s]+/).map(Number)
   const urls = $('#scheduledTaskImages').value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean); const files = [...$('#scheduledTaskFiles').files]
   if (files.length > 10 || urls.length + files.length > 10) throw new Error('每个定时任务最多包含 10 张图片。')
   const localImages = await Promise.all(files.map(readTaskImage))
@@ -583,7 +606,25 @@ async function updateCourses() {
   } catch (error) { notice(error.message, true) } finally { button.disabled = false; button.textContent = previous }
 }
 
+const qqPairing = installQQPairing({$,api,currentAppId:()=>state.config?.qq?.appId || '',onBound:(appId,previousAppId)=>{
+  const changed = appId !== previousAppId || appId !== state.config?.qq?.appId
+  if (state.config) state.config.qq = {appId,appSecret:'********'}
+  $('[data-path="qq.appId"]').value = appId
+  const secret = $('#qqAppSecret')
+  secret.value = ''
+  secret.placeholder = '已设置，留空保留'
+  if (changed) {
+    clearQQDirectory()
+    if (state.status) state.status.qq = {}
+  }
+  renderStatus()
+  void loadQQTargets()
+  api('/status',{cache:'no-store'}).then(status=>{
+    if (csrfToken && state.config?.qq?.appId===appId) { state.status = status; renderStatus() }
+  }).catch(error=>{ if (csrfToken) notice(error.message,true) })
+}})
 const featureConsole = installFeatureConsole({ $, $$, api, notice, escapeHtml, loadCourses })
+const courseImageImport = installCourseImageImport({api,loadCourses})
 const researchConsole = installResearchConsole({ $, $$, api, escapeHtml, go, titles, qqDirectory, ensureDirectory })
 installScheduledTaskConsole()
 for (const [selector,type] of [['[data-path="bot.superAdmin"]','private'], ['[data-path="extras.warningGroup"]','group'], ['[data-path="extras.warningAdmin"]','warning-member'], ['#scheduledTaskTargetId','scheduled']]) bindIdentityInput($(selector),type)
@@ -618,7 +659,8 @@ $('#reminderForm').onsubmit = async (event) => {
   event.preventDefault(); if (!state.editingReminderId) return
   const kind = $('#reminderCycle').value; const recurrence = kind ? { kind, until: $('#reminderUntil').value } : null
   if (kind === 'weekly') recurrence.weekdays = $$('#reminderWeekdays input:checked').map((input) => Number(input.value))
-  if (kind === 'monthly') recurrence.daysOfMonth = $('#reminderMonthDay').value.split(/[,，、\s]+/).map((value) => Number(value.trim())).filter((day) => Number.isInteger(day) && day >= 1 && day <= 31)
+  if (kind === 'dates') recurrence.dates = $('#reminderDates').values
+  if (kind === 'monthly') recurrence.daysOfMonth = $('#reminderMonthDay').value.trim().split(/[,，、\s]+/).map(Number)
   const button = $('#reminderForm button[type="submit"]'); button.disabled = true
   try { await api(`/reminders/${state.editingReminderId}`, { method: 'PUT', body: JSON.stringify({ content: $('#reminderContent').value, dueAt: $('#reminderDueAt').value, recurrence }) }); closeReminderEditor(); await loadReminders(); notice('提醒已修改') } catch (error) { notice(error.message, true) } finally { button.disabled = false }
 }

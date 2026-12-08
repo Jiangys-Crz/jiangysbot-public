@@ -5,15 +5,19 @@ import path from 'node:path'
 import { ConfigManager } from './config.js'
 import { Logger } from './logger.js'
 import { QQBotClient } from './qq.js'
+import { QQPairing } from './qq-pairing.js'
+import { qqPairingRoutes } from './qq-pairing-routes.js'
 import { Store } from './store.js'
 import { JiangysBot } from './bot.js'
 import { CourseStore } from './course-store.js'
+import { readCourseImage } from './course-image-reader.js'
 import { KnowledgeBase } from './knowledge-base.js'
 import { DATA_DIR, ROOT, isQQOpenId, shanghaiDate } from './utils.js'
 import { AuthManager, isSameOrigin } from './auth.js'
 import { reminderUpdateFromInput } from './reminders.js'
 import { dataCatalog, listMemoryFiles } from './data-catalog.js'
 import { WebResearchService } from './web-research.js'
+import { draftTaskInstructions } from './task-instructions.js'
 import { TrainingPlanService, compactSavedTraining } from './training-plans.js'
 
 const config = new ConfigManager(); await config.load()
@@ -23,8 +27,10 @@ const courseStore = new CourseStore(config, logger); await courseStore.init()
 const knowledgeBase = new KnowledgeBase(config, logger); await knowledgeBase.init()
 const auth = new AuthManager(logger); await auth.init()
 const qq = new QQBotClient(config, logger); await qq.init()
+const pairing = new QQPairing()
 const webResearch = new WebResearchService(config)
 const trainingPlans = new TrainingPlanService(config, qq, logger, {
+  draftTask: input => draftTaskInstructions(bot.ai, input),
   generate: (plan, context) => bot.generatePlan(plan, context),
   review: (plan, context) => bot.reviewPlan(plan, context),
   compact: (text, day) => compactSavedTraining(bot.ai, text, day),
@@ -51,8 +57,11 @@ function systemStatus() {
 function statusPayload() { return { service: bot.status(), qq: qq.status(), runtime: store.runtime, courses: courseStore.status(), knowledgeBase: knowledgeBase.status(), system: systemStatus(), version: '2.2.0' } }
 
 const app = express(); app.disable('x-powered-by'); app.set('trust proxy', 1)
+// Vectors are an internal retrieval index, not part of the editable API.
+app.set('json replacer', (key,value) => key === 'taskEmbedding' || key === 'taskIndexKey' ? undefined : value)
 const jsonParser = express.json({ limit: '3mb' })
-app.use((request, response, next) => request.path === '/api/memes/batch' ? next() : jsonParser(request, response, next))
+const uploadRoutes = new Set(['/api/memes/batch','/api/courses/image/recognize'])
+app.use((request, response, next) => uploadRoutes.has(request.path) ? next() : jsonParser(request, response, next))
 app.use((request, response, next) => {
   const startedAt = Date.now(); const requestId = Math.random().toString(36).slice(2, 8)
   logger.info('web/http', `request id=${requestId} method=${request.method} path=${request.path}`)
@@ -88,12 +97,20 @@ app.post('/api/auth/login', async (request, response, next) => {
     next(error)
   }
 })
-app.post('/api/auth/logout', (request, response) => { auth.removeSession(auth.cookieId(request)); response.setHeader('Set-Cookie', auth.clearCookie(request)); response.json({ ok: true }) })
+app.post('/api/auth/logout', (request, response) => { pairing.logout(request.auth); auth.removeSession(auth.cookieId(request)); response.setHeader('Set-Cookie', auth.clearCookie(request)); response.json({ ok: true }) })
 app.get('/api/status', (_request, response) => response.json(statusPayload()))
 app.get('/api/config', (_request, response) => response.json(config.publicValue()))
 app.put('/api/config', async (request, response, next) => { try { logger.info('web/config', `update sections=${Object.keys(request.body || {}).join(',')}`); response.json(await config.update(request.body)) } catch (error) { if (error.status === 400) return response.status(400).json({ error: error.message }); next(error) } })
 app.get('/api/courses/status', (_request, response) => response.json(courseStore.status()))
 app.get('/api/courses/data', (_request, response) => response.json(courseStore.all()))
+app.post('/api/courses/image/recognize', express.json({limit:'7mb'}), async (request,response) => {
+  const draft = await readCourseImage(bot.ai,request.body?.image)
+  response.json({...draft,periodTimes:courseStore.imagePeriodTimes(draft.startDate,draft.lessons)})
+})
+app.post('/api/courses/image/import', async (request,response) => {
+  const result = await courseStore.importImage(request.body)
+  response.json({added:result.courses_new,updated:result.courses_updated,skipped:result.courses_skipped})
+})
 app.put('/api/courses/adjustments/:date', async (request, response, next) => {
   try { response.json(await courseStore.setAdjustment(request.params.date, String(request.body?.sourceDate || ''))) } catch (error) { next(error) }
 })
@@ -139,6 +156,7 @@ async function updateCourses(request, response, next) {
 }
 app.post('/api/courses/update', updateCourses)
 app.post('/api/update', updateCourses)
+app.use('/api/qq/pairing', qqPairingRoutes(pairing,config,qq))
 app.get('/api/qq/targets', async (_request, response) => response.json(await qq.refreshTargetNames()))
 app.put('/api/qq/targets/:type/:id/name', async (request, response) => {
   const { type, id } = request.params
@@ -165,7 +183,8 @@ app.put('/api/training-plans/:userId', async (request, response) => {
   }
   const taskId = request.query.taskId
   if (taskId && !trainingPlans.get(userId, request.body?.mode, taskId)) return response.status(404).json({error:'定时任务不存在。'})
-  const saved = await bot.startTrainingPlan(userId, request.body, {taskId})
+  const {mode,time,slots,target,platform,difficulty,planText} = request.body
+  const saved = await bot.startTrainingPlan(userId, {mode,time,slots,target,platform,difficulty,planText}, {taskId})
   if (!saved) return response.status(404).json({error:'定时任务不存在。'})
   response.json(saved)
 })
@@ -184,7 +203,7 @@ app.put('/api/users/:id', async (request, response, next) => { try { logger.info
 app.delete('/api/users', async (request, response, next) => { try { const removed = await store.removeUsers(request.body?.userIds); logger.warn('web/users', `batch_delete requested=${Array.isArray(request.body?.userIds) ? request.body.userIds.length : 0} removed=${removed.length}`); response.json({ ok: true, removed: removed.length }) } catch (error) { next(error) } })
 app.delete('/api/users/:id', async (request, response, next) => { try { logger.warn('web/users', `delete user_id=${request.params.id}`); await store.removeUsers([request.params.id]); response.json({ ok: true }) } catch (error) { next(error) } })
 app.get('/api/reminders', (_request, response) => response.json(bot.reminders.list()))
-app.put('/api/reminders/:id', async (request, response, next) => { try { const task = bot.reminders.tasks.find((item) => item.id === request.params.id); if (!task) return response.status(404).json({ error: '提醒不存在' }); const parsed = reminderUpdateFromInput(request.body); const updated = await bot.reminders.update(task.userId, task.id, parsed); logger.info('web/reminders', `update task_id=${task.id} user_id=${task.userId} recurrence=${updated.recurrence?.kind || 'none'}`); response.json(updated) } catch (error) { if (/提醒|循环|每周|每月|截止/.test(error.message)) return response.status(400).json({ error: error.message }); next(error) } })
+app.put('/api/reminders/:id', async (request, response, next) => { try { const task = bot.reminders.tasks.find((item) => item.id === request.params.id); if (!task) return response.status(404).json({ error: '提醒不存在' }); const {content, dueAt, recurrence} = request.body; const parsed = reminderUpdateFromInput({content, dueAt, recurrence}); const updated = await bot.reminders.update(task.userId, task.id, parsed); logger.info('web/reminders', `update task_id=${task.id} user_id=${task.userId} recurrence=${updated.recurrence?.kind || 'none'}`); response.json(updated) } catch (error) { if (/提醒|循环|每周|每月|截止/.test(error.message)) return response.status(400).json({ error: error.message }); next(error) } })
 app.delete('/api/reminders/:id', async (request, response, next) => { try { const task = bot.reminders.tasks.find((item) => item.id === request.params.id); if (!task) return response.status(404).json({ error: '提醒不存在' }); logger.warn('web/reminders', `delete task_id=${task.id} user_id=${task.userId}`); await bot.reminders.remove(task.userId, task.id); response.json({ ok: true }) } catch (error) { next(error) } })
 app.get('/api/scheduled-tasks', (_request, response) => response.json(bot.scheduledTasks.list()))
 app.post('/api/scheduled-tasks', async (request, response, next) => { try { const task = await bot.scheduledTasks.add(request.body); response.status(201).json(task) } catch (error) { if (/消息|图片|发送对象|OpenID|时间|循环|每周|每月|截止/.test(error.message)) return response.status(400).json({ error: error.message }); next(error) } })
@@ -210,5 +229,5 @@ async function startServer() {
 config.onChange(async () => { logger.info('JiangysBot/Config', 'configuration applied; reminder schedulers rescheduled'); bot.reminders.reschedule(); bot.scheduleReminders.reschedule(); bot.scheduledTasks.reschedule(); bot.weatherReminders.reschedule(); trainingPlans.reschedule(); qq.reconfigure() })
 await startServer()
 
-async function shutdown(signal) { logger.info('server', `shutdown signal=${signal}`); qq.stop(); clearInterval(bot.reminders.timer); clearInterval(bot.scheduleReminders.timer); clearInterval(bot.scheduledTasks.timer); clearInterval(bot.weatherReminders.timer); clearInterval(trainingPlans.timer); server?.close(async () => { await qq.flushTargets(); process.exit(0) }); setTimeout(() => process.exit(1), 5000).unref() }
+async function shutdown(signal) { logger.info('server', `shutdown signal=${signal}`); pairing.dispose(); qq.stop(); clearInterval(bot.reminders.timer); clearInterval(bot.scheduleReminders.timer); clearInterval(bot.scheduledTasks.timer); clearInterval(bot.weatherReminders.timer); clearInterval(trainingPlans.timer); server?.close(async () => { await qq.flushTargets(); process.exit(0) }); setTimeout(() => process.exit(1), 5000).unref() }
 process.on('SIGTERM', () => shutdown('SIGTERM')); process.on('SIGINT', () => shutdown('SIGINT'))

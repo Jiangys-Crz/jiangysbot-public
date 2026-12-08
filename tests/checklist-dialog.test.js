@@ -22,6 +22,7 @@ async function fixture(t) {
     bot.reminders.pacer.run=fn=>fn()
     bot.ai={async complete(messages,options) {
       const body=JSON.parse(messages[1].content)
+      if (options.label === '编写定时任务提示词') return JSON.stringify({subject:body.content, prompt:'提醒用户处理'+body.content})
       if (options.tools) {
         modelContext=body
         return [{function:{name:'checklist',arguments:JSON.stringify(route)}}]
@@ -44,6 +45,112 @@ async function fixture(t) {
     async restart(){clearInterval(bot.reminders.timer);bot=boot();await bot.reminders.init();clearInterval(bot.reminders.timer)}
   }
 }
+
+test('同一分钟送达三项后，按名称把课程总结挪到13点，保留原事项和另外两项的回执',async t=>{
+  const f=await fixture(t), at=clock('10:00')
+  t.mock.method(Date,'now',()=>at)
+  const reminders=f.bot.reminders
+  reminders.compose=async facts=>facts.content
+  const text=['总结画室课程并记录课时数','更新画室目录借阅提示','核对借阅量']
+  for (const content of text) await reminders.add({user_id:owner},{content,dueAt:new Date(at)})
+  await reminders.tick(at)
+  assert.equal(f.sent.length,3)
+  await f.restart()
+  const reply=await f.ask('画室课程总结调整到13:00',{},at+40000)
+  assert.match(reply,/13:00/)
+  assert.match(reply,/课时数/)
+  assert.doesNotMatch(reply,/上课日期|哪一节|借阅量/)
+  const [only]=f.bot.reminders.list(owner)
+  assert.equal(only.content,text[0])
+  assert.equal(Date.parse(only.dueAt),clock('13:00'))
+  assert.deepEqual(f.bot.reminders.deliveryHistoryFor(owner,at+42000).map(r=>r.content).sort(),[...text].sort())
+  await f.ask('画室课程总结调整到13:00',{source:1,reference:'画室课程总结',when:'13:00'},at+43000)
+  assert.equal(f.bot.reminders.list(owner).length,1)
+  assert.equal(f.bot.reminders.list(owner)[0].id,only.id)
+})
+
+test('同名提醒先选择，周期提醒只加一次',async t=>{
+  const f=await fixture(t), now=clock('10:00')
+  t.mock.method(Date,'now',()=>now)
+  const r=f.bot.reminders
+  r.compose=async facts=>facts.content
+  const recurring=await r.add({user_id:owner},{content:'核对课程总结',dueAt:new Date(now),recurrence:{kind:'daily',hour:10,minute:0}})
+  const second=await r.add({user_id:owner},{content:'提交课程总结',dueAt:new Date(now)})
+  await r.tick(now)
+  const [series]=r.list(owner)
+  assert.equal(series.id,recurring.id)
+  const reply=await f.ask('课程总结改到13:00',{},now+20000)
+  assert.match(reply,/1\. .*课程总结/)
+  assert.equal(r.list(owner).length,1)
+  const index=reply.split('\n').find(line=>line.includes('核对')).match(/^([12])/)[1]
+  await f.ask('第'+index+'个',{},now+30000)
+  const tasks=r.list(owner)
+  assert.equal(tasks.length,2)
+  assert.equal(tasks[0].content,recurring.content)
+  assert.equal(tasks[0].recurrence,null)
+  assert.equal(Date.parse(tasks[0].dueAt),clock('13:00'))
+  assert.notEqual(tasks[0].id,recurring.id)
+  assert.equal(tasks[1],series)
+  assert.equal(Date.parse(series.dueAt),clock('10:00','05'))
+  assert.ok(r.namedChecklistSources(owner,now+31000).some(row=>row.id===second.id))
+})
+
+test('已送达清单中只改统计学作业，13点单独提醒，保留读书会PPT的原记录',async t=>{
+  const f=await fixture(t), now=clock('10:00'), r=f.bot.reminders
+  t.mock.method(Date,'now',()=>now)
+  r.compose=async facts=>facts.content
+  const items=['统计学作业','读书会PPT']
+  const original=await r.replaceChecklist({user_id:owner},null,items,new Date(now),now-1)
+  await r.tick(now)
+  const reply=await f.ask('统计学作业改到13:00',{},now+10000)
+  assert.match(reply,/单独提醒哪一件/)
+  assert.deepEqual(r.list(owner),[])
+  await f.ask('第一项',{},now+20000)
+  const [task]=r.list(owner)
+  assert.notEqual(task.id,original.id)
+  assert.deepEqual(task.items,['统计学作业'])
+  assert.doesNotMatch(task.prompt,/读书会PPT/)
+  assert.equal(Date.parse(task.dueAt),clock('13:00'))
+  assert.deepEqual(r.namedChecklistSources(owner,now+30000).find(row=>row.id===original.id).items,items)
+  await r.tick(clock('13:00'))
+  assert.deepEqual(f.sent.map(msg=>msg.text),['统计学作业、读书会PPT','统计学作业'])
+})
+
+test('单条提醒和同主题的组合清单都已送达时，先分清来源',async t=>{
+  const f=await fixture(t), now=clock('10:00'), r=f.bot.reminders
+  t.mock.method(Date,'now',()=>now)
+  r.compose=async facts=>facts.content
+  await r.replaceChecklist({user_id:owner},null,['统计学作业','读书会PPT'],new Date(now),now-1)
+  await r.add({user_id:owner},{content:'上交统计学作业',dueAt:new Date(now)})
+  await r.tick(now)
+  const reply=await f.ask('统计学作业改到13:00',{},now+10000)
+  assert.match(reply,/有几条提醒都符合/)
+  const combined=reply.split('\n').find(line=>line.includes('读书会PPT')).match(/^(\d+)/)[1]
+  assert.match(await f.ask('第'+combined+'个',{},now+20000),/单独提醒哪一件/)
+  assert.deepEqual(r.list(owner),[])
+  await f.ask('统计学作业',{},now+30000)
+  assert.deepEqual(r.list(owner).map(row=>row.items),[['统计学作业']])
+})
+
+test('旧回执也可明确选中，否定和询问不直接改时间，调课选项优先',async t=>{
+  const f=await fixture(t), now=clock('10:00'), r=f.bot.reminders
+  t.mock.method(Date,'now',()=>now)
+  const receipt={id:'old',userId:owner,content:'总结画室课程并记录课时数',dueAt:new Date(now).toISOString(),deliveredAt:now,text:'记得记录课时数'}
+  r.deliveryHistory.set(owner,[receipt])
+  await f.ask('不想把画室课程总结改到13:00',{},now+10000)
+  assert.deepEqual(r.list(owner),[])
+  assert.match(await f.ask('能不能把画室课程总结改到13:00？',{},now+20000),/确定|确认/)
+  assert.deepEqual(r.list(owner),[])
+  // A response already handled by an active course dialog cannot authorize a later retime.
+  const course=t.mock.method(f.bot.courseChanges,'handle',async (_event,text)=>text==='第二个')
+  await f.ask('第二个',{},now+21000)
+  await f.ask('确认',{source:0},now+22000)
+  assert.deepEqual(r.list(owner),[])
+  course.mock.restore()
+  await f.ask('画室课程总结调整到13:00',{},now+23000)
+  assert.equal(Date.parse(r.list(owner)[0].dueAt),clock('13:00'))
+  await assert.rejects(r.replaceChecklist({user_id:owner},receipt,[receipt.content],new Date(clock('14:00')),now+30000),/已经变化/)
+})
 
 test('改期并追加两件事、移除已完成、重启后只给钟点续提醒，整轮不复活完成项',async t=>{
   const f=await fixture(t)

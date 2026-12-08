@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import net from 'node:net'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -12,6 +13,28 @@ test('管理接口完整验证：认证、CSRF、调休查询与日历、表情�
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'jiangysbot-management-api-'))
   const reservation = net.createServer(); await new Promise((resolve) => reservation.listen(0, '127.0.0.1', resolve))
   const port = reservation.address().port; await new Promise((resolve) => reservation.close(resolve))
+  const screenshot = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aW9kAAAAASUVORK5CYII='
+  const imageRequests = []
+  const imageDraft = {semesterName:'识别测试学期',startDate:'2026-09-07',lessons:[
+    {courseName:'图论实验',weekday:3,weeks:'1,3',periods:'3-4',room:'',teacher:''},
+  ],warnings:['教室文字不清晰，请在预览中核对。']}
+  const model = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const input = JSON.parse(Buffer.concat(chunks))
+    let response
+    if (input.model === 'course-vision-fixture') {
+      imageRequests.push(input.messages[1].content)
+      response = imageDraft
+    } else {
+      const {content} = JSON.parse(input.messages[1].content)
+      response = {subject:content,prompt:'根据当天训练目标安排练习，并告诉用户下一步。'}
+    }
+    res.writeHead(200, {'content-type':'application/json'})
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(response)}}]}))
+  })
+  await new Promise(resolve => model.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => model.close(resolve)))
   const course = { course_unique_id: 'original', course_name: '软件工程', date: '2026-10-26', course_time: '2026-10-26 08:00-09:40', start_time: '08:00', end_time: '09:40', teacher_name: '王老师', room_name: 'A101' }
   const qqUserId = 'A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4'
   const qqGroupId = '17'.repeat(16)
@@ -21,7 +44,7 @@ test('管理接口完整验证：认证、CSRF、调休查询与日历、表情�
   await fs.writeFile(path.join(dir, 'training-plans.json'), JSON.stringify({plans:[
     {userId:qqUserId,taskId:secondPlanId,mode:'training',time:'19:00',target:'图论专题',startDate:'2099-01-01'},
   ]}))
-  await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ server: { host: '127.0.0.1', port }, qq: { appId: '100001' }, bot: { enabled: false }, humanDelay: { enabled: false }, reminders: { enabled: false }, courses: { reminderEnabled: false }, scheduledTasks: { enabled: false }, webResearch: { enabled: false } }))
+  await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ server: { host: '127.0.0.1', port }, ai: {baseUrl:'http://127.0.0.1:'+model.address().port,apiKey:'local-fixture'}, qq: { appId: '100001' }, bot: { enabled: false }, humanDelay: { enabled: false }, reminders: { enabled: false }, courses: { reminderEnabled: false }, scheduledTasks: { enabled: false }, webResearch: { enabled: false } }))
   await fs.writeFile(path.join(dir, 'qq-targets.json'), JSON.stringify({ 100001: {
     private: { [qqUserId]: { id: qqUserId, name:'测试用户' } },
     group: { [qqGroupId]: { id: qqGroupId, name:'' }, [otherGroupId]:{id:otherGroupId,name:'读书群'} },
@@ -54,6 +77,14 @@ test('管理接口完整验证：认证、CSRF、调休查询与日历、表情�
   assert.equal(login.status, 200)
   const { csrfToken } = await login.json(); const cookie = login.headers.get('set-cookie').split(';')[0]
   const request = (url, method = 'GET', body) => fetch(`${base}/api${url}`, { method, headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json', 'x-csrf-token': csrfToken }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+  await t.test('扫码接口沿用管理登录和写操作 CSRF 校验', async () => {
+    for (const [suffix,method] of [['','POST'],['/example','GET'],['/example/qr','GET'],['/example/confirm','POST'],['/example','DELETE']]) {
+      const target = base+'/api/qq/pairing'+suffix
+      assert.equal((await fetch(target,{method})).status,401)
+      if (method!=='GET') assert.equal((await fetch(target,{method,headers:{Cookie:cookie}})).status,403)
+    }
+    assert.equal((await request('/qq/pairing/example/qr')).status,404)
+  })
   assert.equal((await request('/qq/reconnect', 'POST')).status, 200)
   const { qq } = await (await request('/status')).json()
   assert.equal(qq.connected, false)
@@ -88,6 +119,9 @@ test('管理接口完整验证：认证、CSRF、调休查询与日历、表情�
   assert.equal(plan.time, '20:30')
   assert.deepEqual(plan.slots, [{time: '20:30', dayOffset: 0}])
   assert.equal(plan.target, '提高 DP 稳定性')
+  assert.equal(plan.subject,'提高 DP 稳定性')
+  assert.ok(plan.prompt.includes('当天训练'))
+  assert.equal(plan.taskEmbedding, undefined)
   const plans = await (await request('/training-plans')).json()
   assert.equal(plans.length,2)
   assert.equal(plans.find(item=>!item.taskId).difficulty, 'Div. 2')
@@ -120,6 +154,45 @@ test('管理接口完整验证：认证、CSRF、调休查询与日历、表情�
   const settings = await request('/config', 'PUT', { weather: { subscriptions: [{ userId: '12345', city: '上海', enabled: true }] }, vision: { apiKey: 'test-secret' } })
   assert.equal(settings.status, 200); const value = await settings.json()
   assert.equal(value.vision.apiKey, '********'); assert.equal(value.weather.subscriptions[0].city, '上海')
+  await t.test('课表图片识别需登录及 CSRF，预览不写库，确认后才导入实际课程', async () => {
+    const recognize = '/courses/image/recognize', confirm = '/courses/image/import'
+    for (const route of [recognize,confirm]) {
+      const post = headers => fetch(base+'/api'+route,{method:'POST',headers:{'Content-Type':'application/json',Origin:base,...headers},body:'{}'})
+      assert.equal((await post({})).status,401)
+      assert.equal((await post({Cookie:cookie})).status,403)
+    }
+    assert.equal((await request('/config','PUT',{vision:{enabled:true,model:'course-vision-fixture'}})).status,200)
+    assert.equal((await request(recognize,'POST',{image:'data:text/plain;base64,eA=='})).status,400)
+    assert.equal(imageRequests.length,0)
+    const savedFile = path.join(dir,'course-data.json')
+    const previous = await fs.readFile(savedFile,'utf8')
+    const response = await request(recognize,'POST',{image:screenshot})
+    assert.equal(response.status,200)
+    const draft = await response.json()
+    assert.deepEqual(draft,{...imageDraft,periodTimes:[],reviews:[{lessonIndex:null,field:'overview',reason:imageDraft.warnings[0],boxes:[],source:'none'}]})
+    assert.equal(imageRequests.length,1)
+    assert.equal(imageRequests[0].find(part=>part.type==='image_url')?.image_url.url,screenshot)
+    assert.equal(await fs.readFile(savedFile,'utf8'),previous)
+    assert.equal((await request(confirm,'POST',draft)).status,400)
+    assert.equal(await fs.readFile(savedFile,'utf8'),previous)
+
+    const reviewed = {...draft,lessons:draft.lessons.map(row=>({...row,room:'核对后的实验室'})),
+      periodTimes:[{periods:'3-4',start:'09:45',end:'11:20'}]}
+    const submit = async () => {
+      const result = await request(confirm,'POST',reviewed)
+      assert.equal(result.status,200)
+      return result.json()
+    }
+    assert.deepEqual(await submit(),{added:2,updated:0,skipped:0})
+    assert.deepEqual(await submit(),{added:0,updated:0,skipped:2})
+    assert.equal(imageRequests.length,1)
+    const saved = await (await request('/courses/data')).json()
+    const classes = saved.courses.filter(row => row.course_name === '图论实验')
+    assert.deepEqual(classes.map(row => [row.date,row.start_time,row.end_time,row.room_name]),[
+      ['2026-09-09','09:45','11:20','核对后的实验室'],['2026-09-23','09:45','11:20','核对后的实验室'],
+    ])
+    assert.ok(saved.courses.some(row => row.course_unique_id === 'original'))
+  })
   assert.equal((await request('/users/'+qqUserId,'DELETE')).status,200)
   assert.deepEqual(await (await request('/users')).json(),[])
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir,'users.json'),'utf8')),{})

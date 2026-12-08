@@ -1,4 +1,4 @@
-import { chineseNumber, nextOccurrence, parseReminder, reminderClock, timeMatch } from './reminders.js'
+import { chineseNumber, nextOccurrence, parseCalendarRule, parseRecurrenceEnd, parseReminder, reminderClock, timeMatch } from './reminders.js'
 import { normalizeLegacyReminderContent } from './reminder-content.js'
 import { shanghaiDate, shanghaiTime, weekdayLabel } from './utils.js'
 
@@ -12,9 +12,9 @@ const referencedDay = /当天|当日|那一天|那天|同一天|第二天|次日
 const referenceOffset = word => /第二天|次日|翌日/u.test(word) ? 1 : word === '前一天' ? -1 : 0
 const offset = {大后天:3, 后天:2, 明天:1, 明日:1, 明早:1, 明晨:1, 明晚:1, 明夜:1}
 const duration = /(?:半|[\d零〇一二两三四五六七八九十]+)\s*(?:个?小时|分钟|天)\s*(?:以?后|之后)|(?:过|再过)\s*(?:半|[\d零〇一二两三四五六七八九十]+)\s*(?:个?小时|分钟|天)/
-const cadence = /每(?:天|日|周|个?月|个?星期|个?礼拜)|天天/
+const cadence = /工作日|每(?:个|到|逢)?周末|每(?:个)?双休日|每(?:天|日|周|个?月|个?星期|个?礼拜)|天天/
 const vague = /一会儿?|等会儿?|稍后/
-const sameTime = /(?:(?:差不多|大概)?也(?:是|在|按)?|差不多(?:是|在)?|就(?:是|在))(?:这|那)(?:个)?(?:时候|时间(?:点)?|时刻|点儿?)|(?:跟|和)(?:刚才|刚刚|那会儿?|上(?:一)?(?:条|个))(?:的)?(?:提醒)?(?:的)?(?:时间|时候|点)?(?:一样|相同|差不多|一个(?:时间|点))|(?:按|照|沿用)(?:刚才|刚刚|上(?:一)?(?:条|个))(?:的)?(?:提醒)?的?(?:时间|钟点|时刻)|同一(?:个)?(?:时间|时刻|钟点)/u
+const sameTime = /(?:(?:差不多|大概)?也(?:是|在|按)?|差不多(?:是|在)?|就(?:是|在))(?:这|那)(?:个)?(?:时候|时间(?:点)?|时刻|点儿?)|(?:跟|和)(?:刚才|刚刚|那会儿?|上(?:一)?(?:条|个))(?:的)?(?:提醒)?(?:的)?(?:时间|时候|点)?(?:一样|相同|差不多|一个(?:时间|点))|(?:按|照|沿用)(?:刚才|刚刚|上(?:一)?(?:条|个))(?:的)?(?:提醒)?的?(?:时间|钟点|时刻)|(?:同一(?:个)?|同样的?|相同的?)(?:时间(?:点)?|时刻|钟点)/u
 const timingEnd = new RegExp('(?:[，,；;。\\s]*)(?:(?:今天|明天|后天|今晚|明晚|晚上|下午|上午|早上)\\s*)?' + '(?:' + sameTime.source + ')(?:左右|就好|就行|吧|啊)?(?:[，,\\s]*一起提醒(?:我)?)?[。！!\\s]*$','u')
 const periodStart = /^(?:凌晨|早上|上午|中午|下午|傍晚|晚上|夜里)/
 
@@ -29,16 +29,16 @@ const leadingTokens = [
   /[（(]\s*(?:星期|礼拜|周)[一二三四五六日天]\s*[）)]/,
   /\s|北京时间|改在|改到|改成|定在|从|在|于|开始|起|截止(?:到|至)?/,
   /大后天|后天|[今明](?:天|日|晨|早上?|晚上?|夜)/,
-  /每日|每天|天天|每(?:个?月|个?星期|个?礼拜|周)|(?:下下|下|本|这)?(?:星期|礼拜|周)/,
+  /(?:这|本|下下|下)个?月|今年|明年|后年|(?:每(?:一个|个)?|所有)?工作日|每(?:个|到|逢)?周末|每(?:个)?双休日|每日|每天|天天|每(?:个?月|个?星期|个?礼拜|周)|(?:下下|下|本|这)?(?:星期|礼拜|周)/,
   /凌晨|午夜|清晨|早晨|早上?|上午|中午|正午|午间|下午|傍晚|晚上?|夜里|夜间/,
   /再过|过|等会儿?|一会儿?|稍后|个?小时|分钟|以后|之后/,
-  /(?:和|及|[，,])(?=\s*(?:周|星期|礼拜|[一二三四五六日天\d]))/,
+  /(?:和|及|到|至|[～~—，,])(?=\s*(?:周|星期|礼拜|[一二三四五六日天\d]))/,
   /[年月日天号钟点时分刻半后\d零〇一二两三四五六七八九十:：./、-]/,
 ]
 const leadingSchedule = new RegExp('^(?:' + leadingTokens.map(token => token.source).join('|') + ')+','u')
 export function timingLead(text) {
   const lead = (text.match(leadingSchedule)?.[0] || '').trimEnd().replace(/(?:改在|定在|改到|改成|从|在|于)$/u,'')
-  const hasTime = reminderClock(lead) || duration.test(lead) || relativeDay.test(lead) || referencedDay.test(lead) || vague.test(lead) || cadence.test(lead) || sameTime.test(lead) ||
+  const hasTime = reminderClock(lead) || duration.test(lead) || relativeDay.test(lead) || referencedDay.test(lead) || vague.test(lead) || cadence.test(lead) || /(?:这|本|下下|下)个?月\d/u.test(lead) || sameTime.test(lead) ||
     /(?:周|星期|礼拜)[一二三四五六日天]|\d(?:月\d|[-/.]\d)/u.test(lead)
   return hasTime ? lead : ''
 }
@@ -59,14 +59,40 @@ function leadingClause(text) {
   const subject = text.slice(when.length).replace(/^[：:，,\s]+/u,'').trim()
   return {when,subject,explicitSubject:Boolean(reminderClock(when) || duration.test(when))}
 }
+// A reference without an item name still needs context from the conversation.
+export function unnamedReminderSubject(value) {
+  return /^(?:一下|一声|一次|吧|就好|就行|(?:继续|处理|继续做)?(?:它|这|那|刚才|上次|之前)(?:[一二两三四五六七八九十几\d]+)?(?:个|件|项|条|些|组)?(?:事[情项]?|任务|提醒|待办)?)(?:吧|就行)?[。！!\s]*$/u.test(value.trim())
+}
+
+// In “明天同样的时间，交报告也要提醒我” the task comes before
+// the reminder verb. Keep its wording apart from both the date and the clock.
+export function directSameTimeReminder(text) {
+  if (cadence.test(text) || /[?？“”「」]|如果|假如|举例|还是|或者|要不要|能否|能不能|是否|不想|不必|不要|不用|不需要|无需|别.{0,5}提醒|取消|撤销|改(?:到|为|成)|合并|一起提醒|帮我(?:查|搜|生成|推送)|发给我/u.test(text)) return null
+  const middle = /(?:也要|也请|也|还要|再)?(?:提醒(?:一下)?我|喊我|叫我)(?:一下)?/u.exec(text)
+  if (!middle) return null
+  const prefix = text.slice(0,middle.index).trim().replace(/^(?:另外|还有|顺便)[，,、\s]*/u,'').replace(/[，,\s]+$/u,'')
+  const after = text.slice(middle.index+middle[0].length).trim().replace(/[。！!]+$/u,'')
+  if (/(?:提醒(?:一下)?我|喊我|叫我)|[；;]/u.test(after)) return null
+  if (sameTime.test(prefix) && timingLead(prefix)===prefix && /[\p{L}\p{N}]/u.test(after) && !timingLead(after) && !unnamedReminderSubject(after))
+    return {when:prefix,subject:after,explicitSubject:true}
+  const ending = /(?:也(?:要|需要|请)?|还(?:要|需要)|需要|请|记得)?(?:进行)?(?:提醒(?:一下)?我|喊我|叫我)(?:一下|一声)?(?:吧)?[。！!\s]*$/u.exec(text)
+  if (!ending) return null
+  const front = text.slice(0,ending.index).trim().replace(/[，,、\s]+$/u,'').replace(/^(?:另外|还有|顺便)[，,、\s]*/u,'')
+  const {when,subject} = leadingClause(front)
+  if (!sameTime.test(when) || !subject || !/[\p{L}\p{N}]/u.test(subject) || unnamedReminderSubject(subject)) return null
+  return {when,subject,explicitSubject:true}
+}
+
 function scheduleClause(text) {
+  const sameTimeTask = directSameTimeReminder(text)
+  if (sameTimeTask) return sameTimeTask
   const marker = /提醒(?:一下)?我(?:一下)?|喊我(?:一声)?|叫我(?:一声)?/.exec(text)
   if (!marker) {
     const clause = leadingClause(text)
     return !clause.when || /还是|或者|或是/.test(text) ? {when:text} : clause
   }
   const front = text.slice(0, marker.index).trim().replace(/[，,。！？；\s]+$/u,'')
-  const before = front.split(/[。！？；;]|[，,](?!\s*(?:周|星期|礼拜)?[一二三四五六日天1-7])/u).at(-1) || ''
+  const before = front.split(/[。！？；;]|[，,](?!\s*(?:(?:周|星期|礼拜)?[一二三四五六日天1-7]|\d{1,4}[-/.年月日号]))/u).at(-1) || ''
   const after = text.slice(marker.index + marker[0].length).replace(/^[：:，,\s]+/u,'')
   // A clock reference may follow the new item without punctuation, e.g.
   // “提醒我晚上做 Ruby 实验差不多也是这个时候”. Only peel a scheduling suffix.
@@ -138,6 +164,14 @@ export function userDate(text, at) {
   }
 }
 
+// A model may phrase a clarification, but it cannot introduce calendar facts.
+export function groundedReminderQuestion(question, ...facts) {
+  const tokens = /(?:[0-9〇零一二三四五六七八九十]{4}年)?[0-9一二三四五六七八九十]{1,3}月[0-9一二三四五六七八九十]{1,3}(?:日|号)?|(?:\d{4}[-/.])?\d{1,2}[-/.]\d{1,2}|(?:大后天|后天|明天|今天|昨天)|(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天]|(?:凌晨|早上|上午|中午|下午|晚上|傍晚)?(?:\d{1,2}:\d{2}|[\d零〇一二两三四五六七八九十]{1,3}[点时](?:半|一刻|三刻|[\d零〇一二三四五六七八九十]{1,3}分)?)/gu
+  const collect = text => String(text || '').normalize('NFKC').replace(/\s/gu,'').match(tokens) || []
+  const known = new Set(facts.flatMap(collect))
+  return collect(question).every(value=>known.has(value))
+}
+
 export function reminderDayQuestion(now, clock) {
   const local = shanghaiTime(now)
   const label = date => Number(date.slice(5,7)) + '月' + Number(date.slice(8)) + '日' + weekdayLabel(date)
@@ -168,10 +202,22 @@ export function resolveReminderWhen(turns, args, now = new Date(), reference) {
     }
     const at = new Date(turn.at ?? now)
     if (!Number.isFinite(at.getTime())) return {question:'你想在哪一天、几点收到提醒？'}
-    const frequency = cadence.exec(when)
+    let calendar
+    try { calendar = parseCalendarRule(when,at) } catch (error) {
+      if (error.message !== '这些日期是几月份的？') return {question:error.message}
+      const answer = turns.slice(index+1).find(reply =>
+        /^(?:(?:20\d\d年)?\d{1,2}|这(?:个)?|本|下下?个?)月份?[吧。！]?$/u.test(reply.text.trim()))
+      if (!answer) return {question:error.message}
+      const prefix = answer.text.trim().replace(/份?[吧。！]?$/u,'')
+      try { calendar = parseCalendarRule(prefix+when,new Date(answer.at ?? now)) }
+      catch (invalid) { return {question:invalid.message} }
+    }
+    const frequency = cadence.exec(when) || (calendar && {index:when.indexOf(calendar.phrase)})
     if (frequency) {
       recurring = true
-      originalRule = parseReminder(text,at)?.recurrence || originalRule
+      const end = parseRecurrenceEnd(text)
+      if (end.error) return {question:end.error}
+      originalRule = parseReminder(text,at)?.recurrence || (calendar ? {...calendar.rule,until:end.until} : originalRule)
     }
     // A weekday inside “每周三” describes the recurrence, not its start date.
     const start = when.match(/从(.+?)(?:开始|起)/u)?.[1] ?? (frequency ? when.slice(0,frequency.index) : when)
@@ -243,7 +289,7 @@ export function resolveReminderWhen(turns, args, now = new Date(), reference) {
       relative = undefined
     } else if (sameTime.test(when)) {
       const timestamp = Date.parse(reference?.dueAt)
-      if (!Number.isFinite(timestamp)) continue
+      if (!Number.isFinite(timestamp) || (reference.confirmedAt && !(Date.parse(reference.confirmedAt)<=+at))) continue
       const saved = shanghaiTime(timestamp)
       const period = when.match(/凌晨|早上|上午|中午|下午|傍晚|晚上|夜里|今晚|明晚/)?.[0]
       const compatible = !period || (/晚|夜/.test(period) ? saved.hour >= 17 || saved.hour < 2 :
@@ -261,6 +307,14 @@ export function resolveReminderWhen(turns, args, now = new Date(), reference) {
     {question:reminderDayQuestion(now),confirmDay:true} : {question:'几点提醒你合适？直接告诉我时间就行。'}
   const source = String(args || '').trim()
   let parsed = parseReminder(source.includes('提醒我') ? source : '提醒我' + source, now, {allowPast:true})
+  if (subject && unnamedReminderSubject(subject)) {
+    // Only a later user turn can name the missing items on this route. A
+    // checklist tool can instead select a real group from the user's records.
+    const item = parsed?.content?.trim()
+    if (!item || unnamedReminderSubject(item) || !turns.slice(1).some(turn=>turn.text.includes(item)))
+      return {question:'要提醒你的是哪些具体事项？'}
+    subject = item
+  }
   if (subject && (!parsed?.content || refersToTime || (explicitSubject && !recurring) || eventDay.test(subject) ||
       /^(?:(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天]|\d{1,2}月\d{1,2}[日号])/u.test(subject))) {
     parsed = {...parsed, content:subject}

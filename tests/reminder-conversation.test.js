@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { JiangysBot } from '../src/bot.js'
 import { defaults } from '../src/config.js'
 import { chooseConversationTools } from '../src/conversation-tools.js'
+import { TrainingPlanService } from '../src/training-plans.js'
 
 const owner = 'A'.repeat(32)
 const other = 'B'.repeat(32)
@@ -194,6 +195,7 @@ function delegatedDialog(replies, clock, choose = () => replyTool('plan',{})) {
   const jobs=[],messages=[],routes=[]
   bot.ai={async complete(input, options){
     if (options.tools) {routes.push(options.tools.map(t=>t.function.name));return choose(JSON.parse(input[1].content))}
+    if (options.label==='编写定时任务提示词') return JSON.stringify({subject:'画室上课',prompt:'提醒用户准备去画室上课。'})
     if (options.label==='理解自主计划') {assert.ok(replies.length);return JSON.stringify(replies.shift())}
     if (options.label==='澄清提醒条件') return JSON.parse(input[1].content).reason
     throw new Error('unexpected model request')
@@ -205,6 +207,58 @@ function delegatedDialog(replies, clock, choose = () => replyTool('plan',{})) {
     qqOfficial:true,user_id:owner,message_type:'private',sender:{},receivedAt:clock(),
   },text)}
 }
+
+test('一次性考研安排从 QQ 对话保存主题，与同日预览和详细追问共用计划', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(),'jiangys-general-once-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const now = Date.parse('2026-12-06T07:00:00+08:00')
+  const config = {value:structuredClone(defaults)}
+  config.value.bot.privateAllowUsers = [owner]
+  const logger = {info(){},warn(){}}
+  const generated = [], reviewed = [], saved = [], replies = [], routes = []
+  const plans = new TrainingPlanService(config,{},logger,{file:path.join(dir,'plans.json'),clock:()=>now,
+    generate:async (plan,context)=>{
+      generated.push([plan,context.targetDate])
+      return '2026-12-06 周日，下午复习统计学，做一套模拟卷。'
+    },review:async (plan,context)=>reviewed.push([plan,context.previous]),
+  })
+  const bot = new JiangysBot(config,{}, {},logger,{},null,{trainingPlans:plans})
+  bot.reminders.file = path.join(dir,'reminders.json')
+  bot.replySavedReminder = async (_,row)=>saved.push(row)
+  bot.reply = async (_,text)=>replies.push(text)
+  const requests = [
+    {action:'once',whenEvidence:['今天上午十点'],summary:'准备当天的考研计划'},
+    {action:'preview',dayOffset:0,currentIndex:0},
+  ]
+  bot.ai = {async complete(messages,options){
+    const input = JSON.parse(messages[1].content)
+    if (options.tools) {routes.push(input);return replyTool('plan',{})}
+    if (options.label === '编写定时任务提示词') {
+      assert.equal(input.planTopic,'考研')
+      return JSON.stringify({subject:'考研日计划',prompt:'根据目标日期为用户安排考研复习。'})
+    }
+    assert.equal(options.label,'理解自主计划')
+    assert.ok(requests.length,'展开已存安排时应直接读取')
+    return JSON.stringify({...requests.shift(),mode:'general',datedPlan:true,planTopic:'考研'})
+  }}
+  const send = text=>bot.runConversationTools({message_type:'private',qqOfficial:true,user_id:owner,sender:{},receivedAt:now},text)
+  await send('今天上午十点发我当天的考研计划')
+  assert.equal(saved.length,1)
+  const persisted = JSON.parse(await readFile(bot.reminders.file,'utf8')).tasks[0]
+  assert.equal(persisted.job.planTopic,'考研')
+  assert.equal(persisted.job.datedPlan,true)
+  await send('今天的考研怎么安排？')
+  assert.equal(routes[1].tasks[0].planTopic,'考研')
+  const notification = await bot.runReminderJob(persisted,Date.parse(persisted.dueAt))
+  await send('详细一点')
+  assert.equal(routes[2].lastQuery.kind,'generalPlan')
+  assert.equal(generated.length,1)
+  assert.equal(generated[0][0].previewTopic,'考研')
+  assert.equal(generated[0][1],'2026-12-06')
+  assert.equal(reviewed.length,1)
+  assert.equal(reviewed[0][0].prompt,persisted.prompt)
+  assert.deepEqual(replies,[notification,notification])
+})
 
 test('凌晨一次性 AI 委托通过两句确定日期并只创建一项，保留原任务和内容日期',async()=>{
   const day=Date.parse('2026-12-02T01:00:00+08:00')
@@ -219,6 +273,55 @@ test('凌晨一次性 AI 委托通过两句确定日期并只创建一项，保�
   assert.equal(d.jobs.length,1)
   assert.equal(d.jobs[0].dueAt.getTime(),Date.parse('2026-12-02T07:00:00+08:00'))
   assert.deepEqual(d.jobs[0].job,{mode:'general',target:text,dayOffset:0})
+})
+
+test('QQ 保存的周期考研计划把原提示和目标日课表提供给预览模型',async t=>{
+  const dir = await mkdtemp(path.join(tmpdir(),'jiangys-general-recurring-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const now = Date.parse('2026-12-06T07:00:00+08:00')
+  const config = {value:structuredClone(defaults)}, logger={info(){},warn(){}}
+  config.value.bot.privateAllowUsers=[owner]
+  config.value.courses.allowedUsers=[owner]
+  config.value.courses.enabled=true
+  const plans = new TrainingPlanService(config,{},logger,{file:path.join(dir,'plans.json'),clock:()=>now,
+    generate:(plan,context)=>bot.generatePlan(plan,context),
+    draftTask:async input=>{
+      assert.equal(input.planTopic,'考研')
+      return {subject:'考研数学',prompt:'按课表留出上课时间，安排统计学复习。'}
+    }})
+  const store={users:{[owner]:{assistantPreferences:{vp:'五小时竞赛'}}}}
+  const bot = new JiangysBot(config,store,{},logger,{},null,{trainingPlans:plans})
+  const requests=[
+    {action:'save',cadence:'daily',summary:'考研数学',slots:[{time:'10:00',evidence:'上午十点',dayOffset:0}]},
+    {action:'preview',dayOffset:1,currentIndex:1},
+  ]
+  const replies=[],dates=[]
+  bot.replyNotice=async()=>{}
+  bot.reply=async (_,text)=>replies.push(text)
+  bot.courses.query=async ({api,date})=>{dates.push(date);return api==='AllCourse'?'英语课 09:00–10:00':'无考试'}
+  bot.courses.format=String
+  bot.ai={async complete(messages,options){
+    const input=JSON.parse(messages[1].content)
+    if(options.tools){
+      if(input.message.includes('明天')) assert.deepEqual([input.currentPlans[0].datedPlan,input.currentPlans[0].planTopic],[true,'考研'])
+      return replyTool('plan',{})
+    }
+    if(options.label==='理解自主计划') return JSON.stringify({...requests.shift(),mode:'general',datedPlan:true,planTopic:'考研'})
+    assert.equal(input.prompt,'按课表留出上课时间，安排统计学复习。')
+    assert.equal(input.planTopic,'考研')
+    assert.equal(input.targetDate,'2026-12-07')
+    assert.ok(!('vpPreference' in input))
+    if(options.label==='规划本次任务与资料检索') return JSON.stringify({focus:'避开英语课，安排考研复习',tools:[{type:'schedule'}]})
+    assert.equal(options.label,'生成本次个人计划')
+    assert.match(input.personalFacts[0].data,/英语课/)
+    return JSON.stringify({message:'下午 14:00–15:00 复习统计学，整理一页错题。',sources:[]})
+  }}
+  const send=text=>bot.runConversationTools({message_type:'private',qqOfficial:true,user_id:owner,sender:{},receivedAt:now},text)
+  await send('每天上午十点给我发考研数学计划，根据课表安排')
+  await send('明天的考研复习做什么？')
+  assert.deepEqual(dates,['2026-12-07','2026-12-07'])
+  assert.equal(plans.get(owner,'general').planTopic,'考研')
+  assert.match(replies[0],/统计学/)
 })
 
 test('凌晨动态委托的绝对日期和经过时长可直接保存，查询内容中的明天不干扰通知时间',async()=>{
@@ -309,6 +412,7 @@ test('完成 Ruby 后，“今天还有什么任务”列出本人当晚剩余�
   bot.reply = async (_,text) => replies.push(text)
   bot.ai = { async complete(messages, options) {
     const body = JSON.parse(messages[1].content)
+    if (options.label === '编写定时任务提示词') return JSON.stringify({subject:body.content,prompt:'用一句话提醒用户'+body.content})
     if (options.label === '唤醒个人定时任务') return JSON.stringify({mode:'notify'})
     if (body.anchors?.rows) return '[[rows]]'
     if (body.anchors?.finished) return '[[finished]]已经完成了。'
@@ -409,6 +513,7 @@ test('官方私聊连续约定周五的两个提醒，追问早发原因只核�
       assert.deepEqual(options.tools.map(tool=>tool.function.name),['remind'])
       return replyTool('checklist',{source:1})
     }
+    if (options.label==='编写定时任务提示词') return JSON.stringify({subject:'画室上课',prompt:'提醒用户准备去画室上课。'})
     if (options.label==='理解自主计划') return '{"action":"none"}'
     const {anchors}=JSON.parse(messages[1].content)
     return Object.keys(anchors || {}).map(key=>'[['+key+']]').join(' ')
@@ -458,4 +563,108 @@ test('省略“提醒”的追问允许 AI 查看本人送达记录，群聊和�
     assert.ok(!call.tools.includes('delivery_explanation'))
     assert.ok(!call.data.hasRecentDelivery)
   }
+})
+
+test('隔45分钟沿用私聊已保存的10:00，新事项独立落盘且忽略模型虚构的5月8日',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'reminder-same-clock-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  let now=Date.parse('2026-12-06T23:08:00+08:00')
+  t.mock.method(Date,'now',()=>now)
+  const config={value:structuredClone(defaults)}
+  config.value.bot.privateAllowUsers=[owner,other]
+  const bot=new JiangysBot(config,{}, {}, {info(){},warn(){}},{})
+  bot.reminders.file=path.join(dir,'reminders.json')
+  bot.reply=async()=>{}
+  let receivedReference
+  bot.ai={async complete(messages,options){
+    const data=JSON.parse(messages[1].content)
+    if (options.tools) {
+      receivedReference=data.lastConfirmedReminder
+      assert.deepEqual(options.tools.map(tool=>tool.function.name),['remind'])
+      return replyTool('clarify',{topic:'remind',args:'你想在2026年5月8日的几点收到提醒？'})
+    }
+    if (options.label==='编写定时任务提示词') return JSON.stringify({subject:data.content,prompt:'提醒用户'+data.content})
+    if (options.label==='理解自主计划') return '{"action":"none"}'
+    return '[[when]]'
+  }}
+  const send=text=>bot.runConversationTools({message_type:'private',qqOfficial:true,user_id:owner,sender:{},receivedAt:now},text)
+  const original='调整图书馆书目检索提示'
+  const expected=new Date('2026-12-07T10:00:00+08:00').toISOString()
+  await bot.reminders.add({message_type:'private',user_id:owner,receivedAt:now},{content:original,dueAt:new Date(expected)})
+  now+=30*60000
+  await bot.reminders.add({message_type:'private',user_id:other,receivedAt:now},{content:'其他人的安排',dueAt:new Date('2026-12-07T15:00:00+08:00')})
+  now+=15*60000
+  await send('明天同样的时间读书会的借阅量更新也需要进行提醒我')
+  assert.equal(receivedReference.dueAt,expected)
+  const rows=JSON.parse(await readFile(bot.reminders.file,'utf8')).tasks.filter(row=>row.userId===owner)
+  assert.deepEqual(rows.map(row=>[row.content,row.dueAt]),[[original,expected],['读书会的借阅量更新',expected]])
+  assert.equal(bot.reminderQuestions.has(owner),false)
+})
+
+test('没有可承接的实际时刻，只追问需要补充的时间，模型不能编造日期',async()=>{
+  const now=Date.parse('2026-12-06T23:53:00+08:00')
+  const dialog=setup([replyTool('clarify',{topic:'remind',args:'你想在2026年5月8日的几点收到提醒？'})],[],()=>now)
+  await dialog.send('明天提醒我带伞')
+  assert.equal(dialog.commands.length,0)
+  assert.doesNotMatch(dialog.replies.at(-1),/5月|05-08/)
+  assert.match(dialog.replies.at(-1),/几点/)
+  dialog.bot.ai={complete:async()=>'那你在2026年5月8日的几点方便？'}
+  assert.equal(await dialog.bot.reminderQuestionText('明天提醒我带伞','几点提醒你合适？'),'几点提醒你合适？')
+})
+
+test('指代两件事时保留清单工具；模型误选普通提醒也不能把指代词或猜测事项落盘',async()=>{
+  const at=Date.parse('2026-12-06T23:53:00+08:00')
+  const d=setup([replyTool('remind',{args:'2026-12-07 10:00 还伞'}),replyTool('remind',{args:'10:00 还书和取快递',continuation:true})],
+    [sample('anchor','交作业','2026-12-07T02:00:00.000Z')],()=>at)
+  d.bot.reminders.confirmedTimes.set(owner,{id:'anchor',dueAt:'2026-12-07T02:00:00.000Z',at:at-45*60000})
+  await d.send('明天同样的时间提醒我这两件事')
+  assert.ok(d.calls[0].tools.includes('checklist'))
+  assert.equal(d.commands.length,0)
+  assert.match(d.bot.reminderQuestions.get(owner).question,/哪些|哪一/)
+  await d.send('还书和取快递')
+  assert.equal(d.commands[0].parsed.content,'还书和取快递')
+  assert.equal(d.commands[0].parsed.dueAt.toISOString(),'2026-12-07T02:00:00.000Z')
+})
+
+test('要求到点搜好新闻发链接时沿用本人上次确认的钟点，独立保存并执行 AI 委托',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'reminder-linked-news-'))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  let now=Date.parse('2026-12-06T23:08:00+08:00')
+  t.mock.method(Date,'now',()=>now)
+  const config={value:structuredClone(defaults)}
+  config.value.bot.privateAllowUsers=[owner]
+  const sent=[],generated=[]
+  const bot=new JiangysBot(config,{}, {canSendActive:true,sendPrivate:async(_user,text)=>sent.push(text)}, {info(){},warn(){}},{})
+  bot.reminders.file=path.join(dir,'reminders.json')
+  bot.reminders.pacer.run=fn=>fn()
+  bot.reply=async()=>{}
+  bot.replySavedReminder=async()=>{}
+  const original='明天同样的时间提醒我整理最新AI新闻，搜好了给我链接'
+  const ten='2026-12-07T02:00:00.000Z'
+  bot.ai={async complete(messages,options){
+    const input=JSON.parse(messages[1].content)
+    if(options.tools) return replyTool('remind',{args:original})
+    if(options.label==='理解自主计划'){
+      assert.equal(input.confirmedTime.dueAt,ten)
+      return JSON.stringify({action:'once',mode:'headlines',summary:'整理最新AI新闻并附来源链接',whenEvidence:['明天','同样的时间']})
+    }
+    if(options.label==='编写定时任务提示词') return JSON.stringify({subject:input.content,prompt:'按事项要求准备适当的信息，向用户给出结果。'})
+    if(options.label==='唤醒个人定时任务') return '{"mode":"job"}'
+    return '[[when]]'
+  }}
+  await bot.reminders.add({message_type:'private',user_id:owner,receivedAt:now},{content:'交作业',dueAt:new Date(ten)})
+  now+=45*60000
+  await bot.runConversationTools({message_type:'private',qqOfficial:true,user_id:owner,sender:{},receivedAt:now},original)
+  const rows=JSON.parse(await readFile(bot.reminders.file,'utf8')).tasks
+  assert.equal(rows.length,2)
+  assert.deepEqual(rows[1].job,{mode:'headlines',target:original,dayOffset:0})
+  assert.equal(rows[1].dueAt,ten)
+  bot.generatePlan=async(plan,{targetDate})=>{
+    generated.push([plan.mode,plan.target,targetDate])
+    return '新闻摘要与来源 https://example.org/report'
+  }
+  now=Date.parse(ten)
+  await bot.reminders.tick(now)
+  assert.deepEqual(generated,[['headlines',original,'2026-12-07']])
+  assert.ok(sent.includes('新闻摘要与来源 https://example.org/report'))
 })

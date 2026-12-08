@@ -133,7 +133,9 @@ test('课表提醒发给多个用户时同样按间隔依次发送', async (t) =
   const config = { value: { courses: { allowedUsers: ['10001:甲', '10002:乙', '10003:丙'], reminderEnabled: true, reminderCheckIntervalSeconds: 10 }, humanDelay: fast } }
   const sent = []; const onebot = { async sendPrivate(userId) { sent.push({ userId, at: Date.now() }) } }
   const courseStore = { all: () => ({ courses: [course], exams: [] }) }
-  const service = new ScheduleReminderService(config, onebot, logger, courseStore, { file: path.join(directory, 'schedule-reminders.json') })
+  const service = new ScheduleReminderService(config, onebot, logger, courseStore, {
+    file: path.join(directory, 'schedule-reminders.json'), composeNotice: async ({facts}) => facts.name + '快上课了。',
+  })
   await service.tick(Date.parse('2026-09-04T02:00:00Z'))
   assert.equal(sent.length, 3)
   assertSpaced(sent.map((item) => item.at), fast.broadcastGapMinMs, '课表提醒')
@@ -143,7 +145,7 @@ test('多个定时任务同一时刻到点时按间隔依次发送', async (t) =
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'jiangysbot-scheduled-')); t.after(() => fs.rm(directory, { recursive: true, force: true }))
   const config = { value: { scheduledTasks: { enabled: true, checkIntervalSeconds: 10, retryIntervalSeconds: 60 }, humanDelay: fast } }
   const sent = []; const onebot = { async sendGroup(groupId) { sent.push({ groupId, at: Date.now() }) }, async sendPrivate(userId) { sent.push({ userId, at: Date.now() }) } }
-  const service = new ScheduledTaskService(config, onebot, logger, { file: path.join(directory, 'scheduled-tasks.json') })
+  const service = new ScheduledTaskService(config, onebot, logger, { file: path.join(directory, 'scheduled-tasks.json'), draftTask:async ({content}) => ({subject:content,prompt:'提醒用户打卡。'}), compose:async () => '该打卡了。' })
   service.tasks = ['1', '2', '3'].map((id, index) => ({ id: `task-${id}`, target: { type: index === 2 ? 'private' : 'group', id: index === 2 ? '10001' : `10000${id}` }, content: '打卡', images: [], dueAt: new Date(Date.now() - 1000).toISOString(), recurrence: null, attempts: 0, retryAt: null }))
   await service.tick(Date.now())
   assert.equal(sent.length, 3)

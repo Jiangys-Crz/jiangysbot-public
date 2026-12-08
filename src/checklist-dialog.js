@@ -1,6 +1,7 @@
 import { referencedReminderWhen, resolveReminderWhen, sameTimeAnswer } from './reminder-time.js'
 import { briefReminderTime } from './reminder-notice.js'
 import { reminderClock } from './reminders.js'
+import { menuOrdinal } from './activity-menu.js'
 import { shanghaiDate, shanghaiDateTime, shanghaiTime } from './utils.js'
 
 export const checklistDefinition = {
@@ -20,6 +21,7 @@ const progress = /(?:做完|弄完|写完|办完|改完|提交|交|做好|写好
 const entireGroup = /^(?:我|刚才提醒的|这几件事|这几项|这些(?:事情|待办|任务)?|剩余待办|剩下的事|\s)*(?:全部|全都|都|统统)(?:已经|已)?(?:完成|做完|写完|弄完|搞定|做好)了?[。！!\s]*$/u
 const negative = /没|未|还差|差点|没有|还得|快要|快做完|还没|未完|如果|一旦|要是/
 const hypothetical = /^(?:比如|例如|举例|如果|假设|假如|引用|示例|“|「)|(?:会怎样|会发生什么)/
+const nonDirectiveRetime = /[?？“”「」"『』]|(?:要是|如果|假设|假如|举例|比如|例如|能否|可否|是不是|要不要|能不能|可不可以|是否|考虑|打算|听说|据说|不想|不要|不用|先不|暂不|别)|(?:吗|么)[。！!]?$/u
 const uncertainProgress = /[?？“”「」"『』]|是不是|有没有|是否|假如|假设|据说|听说|以为|可能|大概|好像|应该|(?:吗|么|嘛|吧)[。！!\s]*$/u
 const affirmative = text => progress.test(text) && !negative.test(text) && !hypothetical.test(text.trim()) && !uncertainProgress.test(text)
 
@@ -90,6 +92,96 @@ function resolveTime(times, now, reference) {
 
 export class ChecklistDialog {
   constructor(bot) { this.bot=bot; this.questions=new Map(); this.lastRequest=new Map() }
+
+  async retimeReceipt(event,source,reference,when,words) {
+    const items=itemsOf(source)
+    if (items.length===1) return this.handle(event,{source:1,reference,when},words,{sources:[source],current:source,repeat:true})
+    const user=String(event.user_id), now=event.receivedAt || Date.now()
+    this.questions.set(user,{selectSources:[source],scopeItems:items,when,until:now+600000})
+    await this.bot.reply(event,'这条提醒里有几件事，'+when+'要单独提醒哪一件？\n'+items.map((item,i)=>(i+1)+'. '+item).join('\n'),false,false)
+  }
+
+  async retimeNamed(event, text) {
+    const user=String(event.user_id), now=event.receivedAt || Date.now()
+    const choice=this.questions.get(user)
+    if (choice?.selectSources) {
+      this.questions.delete(user)
+      if (choice.until>=now && !event.imageDescription && !event.quotedText && !event.visuals?.length) {
+        if (choice.scopeItems) {
+          const index=menuOrdinal(text,choice.scopeItems.length)
+          const item=index==null ? choice.scopeItems.find(value=>value===text.trim()) : choice.scopeItems[index-1]
+          if (item) {
+            if (!this.bot.reminders.namedChecklistSources(user,now).includes(choice.selectSources[0])) {
+              await this.bot.reply(event,'原提醒已经变化，请再说一次要调整的事项。',false,false)
+              return true
+            }
+            // A new single-item reminder gets its own instructions. Keep the original
+            // receipt available for later questions about the other items.
+            await this.handle(event,{source:0,add:[item],when:choice.when},choice.when+'提醒我'+item,{sources:[]})
+            return true
+          }
+          if (index!==null) {
+            this.questions.set(user,choice)
+            await this.bot.reply(event,'请选择上面的一件待办。',false,false)
+            return true
+          }
+          return false
+        }
+        const confirmed=choice.confirm && /^(?:确认|确定|对|是的?|好的?|改吧)(?:吧|呀)?[。！!]?$/u.test(text.trim())
+        const index=confirmed ? 1 : menuOrdinal(text,choice.selectSources.length)
+        const named=choice.selectSources.filter(row=>row.content===text.trim() || row.subject===text.trim())
+        if (index!=null && (index<1 || index>choice.selectSources.length)) {
+          this.questions.set(user,choice)
+          await this.bot.reply(event,'请选上面列出的一条提醒。',false,false)
+          return true
+        }
+        const source=index==null ? (named.length===1 ? named[0] : null) : choice.selectSources[index-1]
+        if (source) {
+          await this.retimeReceipt(event,source,choice.reference,choice.when,choice.words)
+          return true
+        }
+      }
+    }
+    if (event.imageDescription || event.quotedText || event.visuals?.length) return false
+    const tentative=nonDirectiveRetime.test(text)
+    const request=tentative ? text.trim().replace(/^(?:(?:我|你)?(?:能不能|能否|可不可以|可否|是否可以|不想|不要|不用|别|暂不|先不)|如果|假设|假如)\s*/u,'').replace(/(?:吗|么)?[?？。！!]*$/u,'') : text.trim()
+    const match=request.match(/^(?:请|麻烦)?(?:帮我)?(?:把|将)?([^，,。；;\n]{2,60}?)(?:的提醒|提醒)?\s*(?:调整到|调到|改到|改为|挪到|推迟到|移到|换到)\s*(.+?)(?:吧|就好|就行)?[。！!]?$/u)
+    if (!match || !briefTiming.test(match[2]) || !reminderClock(match[2])) return false
+    const [,reference,when]=match
+    const key=subjectKey(reference)
+    if (key.length<2 || /这条|那个|上一个|刚刚|上一条|之前的|所有|全部|每[周天日月]/u.test(key)) return false
+    const matchesSubject=value=>{
+      const title=subjectKey(value)
+      if (title.includes(key)) return true
+      // 改期时常把动词和宾语调换，如“展板整理”对应“整理展板”。
+      for (let split=2; split<=key.length-2; split++) {
+        if (title.includes(key.slice(split)+key.slice(0,split))) return true
+      }
+      return false
+    }
+    const candidates=this.bot.reminders.namedChecklistSources(user,now).filter(row=>
+      [row.subject,...itemsOf(row)].some(value=>value && matchesSubject(value)))
+    // Pending edits already have their own tool with validation of model-supplied
+    // times and task versions. A receipt must never supersede that flow.
+    if (candidates.some(row=>!row.deliveredAt)) return false
+    const sources=candidates
+    if (!sources.length) return false
+    if (tentative && /不想|不要|不用|暂不|先不|别/u.test(text)) {
+      await this.bot.reply(event,'好，保留原安排。',false,false)
+      return true
+    }
+    if (sources.length>1 || tentative) {
+      const selectSources=sources.slice(0,5)
+      this.questions.set(user,{selectSources,reference,when,words:request,confirm:sources.length===1,until:now+600000})
+      const names=selectSources.map((row,i)=>(i+1)+'. '+row.content+'（'+briefReminderTime(new Date(row.dueAt),now)+'）')
+      const question=sources.length===1 ? '可以。确定把“'+sources[0].content+'”改到'+when+'吗？' : '有几条提醒都符合。你想把哪条改到'+when+'？\n'+names.join('\n')
+      await this.bot.reply(event,question,false,false)
+      return true
+    }
+    this.lastRequest.set(user,now)
+    await this.retimeReceipt(event,sources[0],reference,when,text)
+    return true
+  }
 
   context(event,text,allowed) {
     if (!allowed) return {}
@@ -189,7 +281,8 @@ export class ChecklistDialog {
         times.push({text:shanghaiDate(new Date(source.dueAt)),at:now})
       }
       times.push({text:when,at:now,askedDay:!!draft?.confirmDay})
-      const resolved=resolveTime(times,now,this.bot.recentReminderTime(event,now))
+      const referenceTurn=times.findLast(t=>referencedReminderWhen(t.text))
+      const resolved=resolveTime(times,now,this.bot.recentReminderTime(event,referenceTurn?.at || now,referenceTurn?.text))
       if (!resolved.parsed) {
         this.questions.set(user,{call,source,words,times,confirmDay:resolved.confirmDay,until:now+600000})
         return ask(resolved.question || nextPrompt)

@@ -156,7 +156,7 @@ test('个人任务按 VP 活动日暂停后保留时段、正文和缓存，日�
   const times = (a,b) => manager.inWindow(owner,rows,day(a),day(b))[0]?.displaySchedule || ''
   assert.match(times(6,7),/09:00/)
   assert.doesNotMatch(times(6,7),/21:00/)
-  assert.match(times(7,8),/21:00/)
+  assert.match(times(7,8),/21:00（次日计划）/)
   assert.doesNotMatch(times(7,8),/09:00/)
   const restored = await manager.update(owner,muted,{paused:false,pausedVpWeekdays:[]},now)
   assert.equal(restored.dueAt,'2026-12-02T01:00:00.000Z')
