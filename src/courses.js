@@ -88,6 +88,55 @@ export function detectCourseQuery(text, recentDays = 7) {
   return null
 }
 function itemDate(item, kind) { return String(kind === 'course' ? item.date || item.course_time || '' : item.exam_time || '').match(/\d{4}-\d{2}-\d{2}/)?.[0] }
+
+// A teacher/room belongs to an actual course. A date narrows the search
+// when supplied, but isn't required to look up a named subject.
+export function courseDetailQuery(text, call, last) {
+  const detail = call.detail || (/老师|任课教师|谁(?:来)?教/.test(text) ? 'teacher' :
+    /教室|在哪(?:儿|里)?上|上课地点/.test(text) ? 'room' : '')
+  if (!detail) return null
+  const period = text.match(/\d{4}-\d{2}-\d{2}|大后天|后天|今天|今日|明天|明日|下{1,3}(?:一)?节|(?:(?:这|本|下下?)个?)?(?:周|星期|礼拜)[一二三四五六日天]|本周|这周|下下周|下周/)?.[0]
+  const scope = period && detectCourseQuery(period.startsWith('下') && period.endsWith('节') ? period : period+'课程')
+  const quote = normalize(text)
+  let name = [call.courseName,call.args].find(value => typeof value === 'string' && value.trim() && value !== period &&
+    value !== '全部' && quote.includes(normalize(value)) && !/老师|教师|谁教|教室|上课地点|哪|[？?]/.test(value))?.trim()
+  if (!name) {
+    const phrase = (period ? text.replace(period,'') : text).replace(/^(?:请问|请|那|我想知道|帮我查一下|查一下|我(?:的)?|课表里(?:的)?)+/u,'').trim()
+    name = phrase.match(/^(.{1,65}?)(?:这门课|这节课|课)?(?:的)?(?:老师|任课教师|是谁教|谁教|在哪(?:儿|里)?上|在哪(?:个)?教室|的?上课地点)/u)?.[1]?.trim()
+  }
+  if (/^(?:(?:这|那|哪)(?:些|门|节)?|的)?(?:上课|课表|课程|课)?(?:分别|都|各自)?的?$|^是$|[，,？！?]/u.test(name || '')) name=''
+  const prior = last?.kind === 'course' ? last : null
+  if (call.selectedCourse && prior?.pendingDetail === detail && prior.courseNames?.includes(call.selectedCourse)) name=call.selectedCourse
+  const meta = scope || ((!name || call.selectedCourse) && prior?.courseScope) || {api:'AllCourse'}
+  return {...meta, detail, courseName:name || '', previousNames:!name && !scope ? prior?.courseNames || [] : [],
+    allMatches:/分别|各自|每门|这些课|都在哪/.test(text)}
+}
+
+function courseDetailText(payload) {
+  const {detail, courseName, previousNames = [], queryDate, range} = payload._meta
+  let rows = payload.courses
+  if (courseName) {
+    const name = normalize(courseName)
+    const exact = rows.filter(row => normalize(row.course_name) === name)
+    rows = exact.length ? exact : rows.filter(row => normalize(row.course_name).includes(name))
+  } else if (previousNames.length) {
+    rows = rows.filter(row => previousNames.includes(row.course_name))
+  } else if (!queryDate && !range && !payload._meta.nextClass) {
+    return {text:'你想问哪门课？告诉我课名或简称就行。', names:[]}
+  }
+  const names = [...new Set(rows.map(row=>row.course_name).filter(Boolean))]
+  if (!names.length) return {text:`课表里没找到${queryDate ? queryDate+'的' : ''}${courseName ? '「'+courseName+'」' : '这门课'}的记录。`, names}
+  if (names.length > 1 && (courseName || previousNames.length) && !payload._meta.allMatches) {
+    return {text:'匹配到几门课：'+names.join('、')+'。你想问哪一门？', names, pendingDetail:detail}
+  }
+  const field = detail === 'teacher' ? 'teacher_name' : 'room_name'
+  const label = detail === 'teacher' ? '任课教师' : '上课地点'
+  const facts = names.map(name => {
+    const values = [...new Set(rows.filter(row=>row.course_name===name).map(row=>String(row[field] || '').trim()).filter(Boolean))]
+    return name+'的'+label+(values.length ? '：'+values.join('、') : '在课表中未填写')+'。'
+  })
+  return {text:facts.join('\n'), names}
+}
 function examHasEnded(item, current) {
   const date = itemDate(item,'exam')
   if (!date) return null
@@ -178,5 +227,6 @@ export class CourseService {
     ].join('\n'))
     return `${meta.emoji} ${meta.title}（${list.length} ${meta.unit}）\n\n${lines.join('\n\n')}`
   }
+  detail(payload) { return courseDetailText(payload) }
   aiPrompt(payload) { return `用户询问${payload._meta.title}。当前系统时间为${payload._meta.currentTime}。数据如下：${JSON.stringify(payload)}\n请用日常说话风格完整列出每条信息。课程列名称、时间、教室、老师；考试列名称、时间、教室、座位、校区。若数据带有“状态”，请如实说明正在进行或未开始；“今日剩余课程”数据已按当前时间过滤，不能补充已结束课程。不要提接口或 JSON。` }
 }

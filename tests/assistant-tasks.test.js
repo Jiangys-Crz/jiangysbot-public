@@ -478,3 +478,62 @@ test('问候不消费真实待补的提醒，下一条早上八点仍承接原�
   assert.equal(saved.content,'带借书证')
   assert.equal(+saved.dueAt,Date.parse('2026-12-04T08:00:00+08:00'))
 })
+
+test('私聊直接问任课老师走有效课表，后续教室承接同一门课并重新核对权限', async () => {
+  const f=fixture([])
+  delete f.bot.reply
+  f.config.value.courses.enabled=true
+  f.config.value.courses.allowedUsers=[userId]
+  f.config.value.humanDelay.enabled=false
+  f.bot.onebot.sendEvent=async (_event,body) => f.messages.push(body)
+  let count=0
+  f.bot.courses.store={query(api) {
+    assert.equal(api,'AllCourse')
+    count++
+    return {courses:[{course_name:'概率论与数理统计',date:'2026-12-09',teacher_name:'李老师',room_name:'B302'}]}
+  }}
+  f.bot.ai.complete=async(messages,options)=>{
+    const data=JSON.parse(messages[1].content)
+    if (!options.tools) return data.results.join('\n')
+    const detail=data.message.includes('老师') ? 'teacher' : 'room'
+    return [toolCall('course',detail==='teacher' ? {detail,courseName:'概率论'} : {detail})]
+  }
+  await f.send('概率论老师是谁')
+  await f.send('那这门课在哪里上？')
+  assert.deepEqual(f.messages,['概率论与数理统计的任课教师：李老师。','概率论与数理统计的上课地点：B302。'])
+  assert.equal(count,2)
+  f.config.value.courses.allowedUsers=[]
+  await f.send('那这门课在哪里上？')
+  assert.equal(count,2)
+  assert.equal(f.messages.at(-1),f.config.value.courses.noPermissionText)
+})
+
+
+test('教师查询有两个匹配时可直接回课名；另问明天的课表走日期查询', async () => {
+  const f=fixture([])
+  delete f.bot.reply
+  f.config.value.courses.enabled=true
+  f.config.value.courses.allowedUsers=[userId]
+  f.config.value.humanDelay.enabled=false
+  f.bot.onebot.sendEvent=async (_event,body) => f.messages.push(body)
+  f.bot.courses.store={query:()=>({courses:[
+    {course_name:'设计原理',date:'2026-12-09',teacher_name:'王老师'},
+    {course_name:'设计实验',date:'2026-12-10',teacher_name:'赵老师'},
+  ]})}
+  f.bot.ai.complete=async(messages,options)=>{
+    const data=JSON.parse(messages[1].content)
+    if (!options.tools) return data.results.join('\n')
+    if (data.message==='明天什么课') return [toolCall('course',{args:'明天'})]
+    return data.message.includes('老师') ? [toolCall('course',{courseName:'设计',detail:'teacher'})] : [toolCall('conversation')]
+  }
+  await f.send('设计老师是谁')
+  assert.match(f.messages.at(-1),/设计原理、设计实验/)
+  await f.send('设计实验')
+  assert.equal(f.messages.at(-1),'设计实验的任课教师：赵老师。')
+  await f.send('设计老师是谁')
+  await f.send('第一个')
+  assert.equal(f.messages.at(-1),'设计原理的任课教师：王老师。')
+  await f.send('设计老师是谁')
+  await f.send('明天什么课')
+  assert.deepEqual(f.slashCommands,['/course 明天'])
+})

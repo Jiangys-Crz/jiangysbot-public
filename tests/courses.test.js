@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { CourseService, detectCourseQuery } from '../src/courses.js'
+import { CourseService, courseDetailQuery, detectCourseQuery } from '../src/courses.js'
 import { CourseStore } from '../src/course-store.js'
 
 test('识别中英文课程命令', () => {
@@ -182,4 +182,28 @@ test('下节/下下节按未开始课程取第 1、2 节，今天没课顺延到
   const late = await service.query(detectCourseQuery('下节什么课'), evening)
   assert.deepEqual(late.courses.map((item) => item.course_name), ['明天物理'])
   assert.equal(late._meta.upcomingTotal, 2)
+})
+
+
+test('按课程简称查任课教师和教室，识别重名、空字段与有日期的查询', async () => {
+  const courses = [
+    {course_name:'概率论基础', date:'2026-12-09', teacher_name:'李老师', room_name:'A101'},
+    {course_name:'概率论基础', date:'2026-12-16', teacher_name:'李老师', room_name:'B201'},
+    {course_name:'概率论实验', date:'2026-12-10', teacher_name:'', room_name:'实验室'},
+  ]
+  const service = new CourseService({}, {info(){}}, {query:()=>({courses})})
+  async function ask(text, call = {}, prior = null) {
+    const meta=courseDetailQuery(text,call,prior)
+    return service.detail(await service.query(meta))
+  }
+  assert.match((await ask('概率论老师是谁',{courseName:'概率论',detail:'teacher'})).text,/匹配到几门课/)
+  assert.deepEqual(await ask('概率论基础老师是谁',{args:'概率论基础'}), {text:'概率论基础的任课教师：李老师。',names:['概率论基础']})
+  assert.match((await ask('概率论实验老师是谁')).text,/未填写/)
+  assert.match((await ask('概率论基础2026-12-09在哪上')).text,/A101/)
+  assert.doesNotMatch((await ask('概率论基础2026-12-09在哪上')).text,/B201|实验室/)
+  assert.match((await ask('2026-12-16哪门课在哪里上',{detail:'room'})).text,/B201/)
+  const previous={kind:'course',courseNames:['概率论基础'],courseScope:{api:'AllCourse',date:'2026-12-09'}}
+  assert.equal((await ask('那这门课在哪里上？',{detail:'room'},previous)).text,'概率论基础的上课地点：A101。')
+  assert.match((await ask('这门课的老师是谁？',{detail:'teacher'})).text,/哪门课/)
+  assert.match((await ask('天文课老师是谁',{courseName:'概率论基础',detail:'teacher'},previous)).text,/没找到/)
 })

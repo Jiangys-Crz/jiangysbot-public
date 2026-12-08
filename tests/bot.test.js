@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AIService } from '../src/ai.js'
+import { CourseService } from '../src/courses.js'
 import { JiangysBot, canCreateReminderHere, courseQueryRendersImages, detectFavorabilityCommand, expandFollowUpQuery, formatFavorabilityRanking, formatReminderList, groupCoursesByWeek, hasKnowledgeTopic, isExplicitBotMention, isFavorabilityQuery, isHelpCommand, isKnowledgeQuestion, splitSentences, stripBotNickname } from '../src/bot.js'
 import { defaults } from '../src/config.js'
 
@@ -454,6 +455,29 @@ test('跨多周的课程查询逐周各生成一张课表图片', async () => {
   assert.equal(images.length, 2)
   assert.match(texts.join('\n'), /跨 2 周/)
   for (const image of images) assert.equal(image.subarray(1, 4).toString(), 'PNG')
+})
+
+test('一周课表图片发送失败时给出这周的课程文字，其余周照常发图', async () => {
+  const config = { value: { courses: { enabled: true, keywords: [], recentDays: 14 } } }
+  const bot = new JiangysBot(config, {}, {}, {info(){},warn(){}}, {})
+  const courses = ['2026-12-07','2026-12-14'].map((date,i)=>({
+    date, course_name:['数据结构','离散数学'][i], start_time:'09:00', end_time:'10:30',
+    room_name:'教学楼 A101', teacher_name:'陈老师',
+  }))
+  bot.courses = {
+    allowed:()=>true, format:CourseService.prototype.format,
+    query:async()=>({courses, _meta:{kind:'course',title:'最近课程',emoji:'📅',unit:'节',api:'AllCourse'}}),
+  }
+  let images=0
+  bot.replyImage=async()=>{ if (++images===1) throw new Error('upload unavailable') }
+  const texts=[]
+  bot.reply=async(_event,text)=>{texts.push(text)}
+  await bot.handleCourse({message_type:'private',user_id:'1',sender:{}},'最近课程')
+  assert.equal(images,2)
+  assert.equal(texts.length,2)
+  assert.match(texts[0],/共 2 节，跨 2 周/)
+  for (const detail of ['数据结构','2026-12-07','09:00-10:30','教学楼 A101','陈老师']) assert.ok(texts[1].includes(detail), detail)
+  assert.doesNotMatch(texts.join('\n'),/离散数学|已发送课表图片|课程服务暂时不可用/)
 })
 
 test('固定模板回复保持完整，AI 回复最多三条短句且只记忆实际发出的内容', async () => {

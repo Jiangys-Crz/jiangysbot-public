@@ -2,7 +2,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { AIService, unsafePrompt } from './ai.js'
 import { qqDisplayName } from './qq.js'
-import { CourseService, detectCourseQuery } from './courses.js'
+import { CourseService, courseDetailQuery, detectCourseQuery } from './courses.js'
 import { CourseChangeDialog, isCourseworkRetime, looksLikeCourseNotice } from './course-change-dialog.js'
 import { courseNoticeImage, isNoticeImageCaption } from './course-notice-image.js'
 import { CONFIRMED_REMINDER_AGE, ReminderService, chineseNumber, parseAdminReminder, parseReminder, recurrenceLabel } from './reminders.js'
@@ -826,17 +826,24 @@ export class JiangysBot {
     await this.replySavedReminder(event, task, {delegated: Boolean(delegated), targetLabel})
     return true
   }
-  async handleCourse(event, text) {
+  async handleCourse(event, text, detailQuery = null) {
     const cfg = this.config.value.courses; if (!cfg.enabled) return false
-    let meta = detectCourseQuery(text, cfg.recentDays); if (!meta && cfg.keywords.some((word) => text.includes(word))) meta = { api: 'TodayCourse', strict: true }
+    let meta = detailQuery || detectCourseQuery(text, cfg.recentDays); if (!meta && cfg.keywords.some((word) => text.includes(word))) meta = { api: 'TodayCourse', strict: true }
     if (!meta) return false
     this.logger.info('JiangysBot/Router', `route=course user=${this.userLabel(event)} session=${this.sessionDisplay(event)} api=${meta.api || 'help'}`)
     if (event.message_type === 'group' && !this.shouldReply(event, text)) return false
     if (!this.courses.allowed(event.user_id) || (cfg.onlyDirect && event.message_type !== 'private')) { await this.reply(event, cfg.noPermissionText, false); return true }
     if (meta.help) { await this.reply(event, this.courses.help(), false); return true }
-    this.rememberTopic(event, { kind: String(meta.api).includes('Exam') ? 'exam' : 'course' })
     try {
       const payload = await this.courses.query(meta); const items = payload._meta.kind === 'course' ? payload.courses : payload.exams
+      const detail = meta.detail && this.courses.detail(payload)
+      const courseNames = detail ? detail.names : [...new Set(items.map(item=>item.course_name).filter(Boolean))]
+      const courseScope = payload._meta.queryDate ? {api:'AllCourse',date:payload._meta.queryDate} : {api:meta.api,...(meta.range && {range:meta.range})}
+      this.rememberTopic(event, payload._meta.kind === 'course' ? {kind:'course',courseNames,courseScope, ...(detail?.pendingDetail && {pendingDetail:detail.pendingDetail})} : {kind:'exam'})
+      if (detail) {
+        await this.reply(event, detail.text, false)
+        return true
+      }
       if (meta.nextClass) {
         // 下节/下下节/下下下节：只回复被问到的那一节；取不到时说明剩余未上课节数不够。
         if (!items.length) {
@@ -855,11 +862,17 @@ export class JiangysBot {
         }
         const weeks = groupCoursesByWeek(items)
         if (!weeks.length) { await this.reply(event, this.courses.format(payload), false); return true }
-        if (weeks.length === 1) await this.reply(event, `📅 ${meta.title}（${items.length} 节）\n课程名称、时间、地点和教师均已完整列在课表图片中。`, false, false)
-        else await this.reply(event, `📅 ${meta.title}（${items.length} 节，跨 ${weeks.length} 周）\n已按周生成课表图片，课程名称、时间、地点和教师均已完整列在图中。`, false, false)
+        const span = weeks.length > 1 ? `，跨 ${weeks.length} 周` : ''
+        await this.reply(event, `${meta.title}共 ${items.length} 节${span}。`, false, false)
         for (const [index, week] of weeks.entries()) {
-          const image = createWeeklyScheduleImage(week.items, week.start, scheduleImageTitle(payload._meta, index + 1, weeks.length))
-          await this.replyImage(event, image)
+          const title = scheduleImageTitle(payload._meta, index + 1, weeks.length)
+          try {
+            const image = createWeeklyScheduleImage(week.items, week.start, title)
+            await this.replyImage(event, image)
+          } catch (error) {
+            this.logger.warn('JiangysBot/Course', `weekly image unavailable week=${week.start} error=${error.message}`)
+            await this.reply(event, this.courses.format({...payload, _meta:{...payload._meta,title}, courses:week.items}), false, false)
+          }
         }
       } else await this.reply(event, this.courses.format(payload), false)
     }
@@ -1136,6 +1149,8 @@ export class JiangysBot {
       pendingReminder: reminderQuestion ? {topic: reminderQuestion.topic, request:reminderQuestion.text, question:reminderQuestion.question,
         history:(reminderQuestion.turns || []).map(t => ({text:t.text,beijingTime:shanghaiDateTime(t.at)}))} : undefined,
     })
+    const lastCourse = this.followUpTopic(event)
+    if (lastCourse?.pendingDetail && !calls.some(call=>call.name==='course')) delete lastCourse.pendingDetail
     if (calls.some(call=>call.name==='course_change')) return this.courseChanges.handle(event,text,{routed:true})
     const activityCall=calls.find(call=>call.name==='activity_options')
     if (activityCall) return this.courseChanges.personalOptions(event,activityCall)
@@ -1170,7 +1185,12 @@ export class JiangysBot {
     if (calls.length === 1 && calls[0].name === 'conversation') return false
     const results = []
     const sendResults = async () => {
-      if (results.length) await this.reply(event, await composeToolReply(this.ai, text, results.splice(0)), false, false)
+      if (!results.length) return
+      const facts = results.splice(0)
+      const last = this.followUpTopic(event)
+      // A subsequent ordinal must select the same course the user saw.
+      const menu = last?.pendingDetail && facts.some(fact=>fact.includes(last.courseNames.join('、')))
+      await this.reply(event, menu ? facts.join('\n\n') : await composeToolReply(this.ai, text, facts), false, false)
     }
     for (const call of calls) {
       const name = call.name
@@ -1205,6 +1225,14 @@ export class JiangysBot {
         if (await this.runPlanningRequest(event, text, recent, pending)) return true
       }
       if (factualTools.has(name)) {
+        if (name === 'course' && (call.detail || calls.length === 1)) {
+          const detail = courseDetailQuery(text,call,this.followUpTopic(event))
+          if (detail) {
+            const handled = await this.handleCourse({...event,[toolOutput]:results},text,detail)
+            if (!handled) results.push('当前课表查询未开启。')
+            continue
+          }
+        }
         if (name === 'exam') {
           const query = detectCourseQuery(text,this.config.value.courses.recentDays)
           // Each tool call can cover a different date in a compound question.

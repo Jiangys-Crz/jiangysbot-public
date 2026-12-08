@@ -1,4 +1,4 @@
-import { createCanvas } from '@napi-rs/canvas'
+import { createCanvas, GlobalFonts } from '@napi-rs/canvas'
 import { shanghaiDate } from './utils.js'
 
 const DAY_NAMES = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
@@ -10,6 +10,37 @@ const PALETTE = [
   { fill: '#FFE5EA', edge: '#D74B68', title: '#9B2440' },
   { fill: '#E3F7F5', edge: '#249C95', title: '#12625D' },
 ]
+
+const CJK_FAMILIES = [
+  'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'PingFang SC',
+  'Hiragino Sans GB', 'Source Han Sans SC', 'WenQuanYi Micro Hei', 'DengXian', 'SimHei', 'SimSun',
+]
+let scheduleFamily
+
+function scheduleFontFamily() {
+  if (scheduleFamily) return scheduleFamily
+  const installed = new Set(GlobalFonts.families.map(font => font.family))
+  const candidates = CJK_FAMILIES.filter(family => installed.has(family)).map(family => `"${family}"`)
+  const probe = createCanvas(48, 48).getContext('2d')
+  function glyph(char) {
+    probe.clearRect(0, 0, 48, 48)
+    probe.fillText(char, 2, 36)
+    return Buffer.from(probe.getImageData(0, 0, 48, 48).data)
+  }
+  // Native Canvas can accept an unknown font name and draw identical missing
+  // glyphs for all Chinese text. Check the actual raster in both used weights.
+  for (const family of [...candidates, 'sans-serif']) {
+    const usable = ['normal', 'bold'].every(weight => {
+      probe.font = `${weight} 32px ${family}`
+      const missing = glyph('\u0378')
+      const first = glyph('课')
+      const last = glyph('表')
+      return !first.equals(missing) && !last.equals(missing) && !first.equals(last)
+    })
+    if (usable) { scheduleFamily = family; return family }
+  }
+  throw new Error('无法生成课表图片：未找到支持中文的字体。')
+}
 
 function addDays(date, amount) {
   const [year, month, day] = String(date).split('-').map(Number)
@@ -82,20 +113,21 @@ export function createWeeklyScheduleImage(courses, start, title = '本周课程�
     if (!colorByCourse.has(key)) colorByCourse.set(key, PALETTE[colorByCourse.size % PALETTE.length])
   }
 
+  const family = scheduleFontFamily()
   const canvas = createCanvas(width, height)
   const ctx = canvas.getContext('2d'); ctx.fillStyle = '#F6F9FC'; ctx.fillRect(0, 0, width, height)
-  ctx.fillStyle = '#123152'; ctx.font = 'bold 46px "Noto Sans CJK SC", "Hiragino Sans GB", sans-serif'; ctx.fillText(String(title || '本周课程表'), padding, 65)
-  ctx.font = '26px "Noto Sans CJK SC", "Hiragino Sans GB", sans-serif'; ctx.fillStyle = '#557087'; ctx.fillText(`${allDates[0]} 至 ${allDates.at(-1)}  ·  共 ${(courses || []).length} 节课程`, padding, 108)
+  ctx.fillStyle = '#123152'; ctx.font = `bold 46px ${family}`; ctx.fillText(String(title || '本周课程表'), padding, 65)
+  ctx.font = `26px ${family}`; ctx.fillStyle = '#557087'; ctx.fillText(`${allDates[0]} 至 ${allDates.at(-1)}  ·  共 ${(courses || []).length} 节课程`, padding, 108)
 
   const yFor = (minutes) => contentTop + Math.max(0, Math.min(contentHeight, (minutes - dayStart) * pxPerMinute))
 
   // 表头：周几 + 日期（含最左“时间”刻度列）
-  ctx.font = 'bold 24px "Noto Sans CJK SC", "Hiragino Sans GB", sans-serif'; ctx.fillStyle = '#557087'; ctx.fillText('时间', padding + 8, titleHeight + 30)
+  ctx.font = `bold 24px ${family}`; ctx.fillStyle = '#557087'; ctx.fillText('时间', padding + 8, titleHeight + 30)
   for (const date of dates) {
     const dayIndex = allDates.indexOf(date); const x = gridLeft + dates.indexOf(date) * columnWidth
     ctx.fillStyle = dayIndex >= 5 ? '#EEF3F8' : '#E5F1FC'; ctx.fillRect(x, titleHeight, columnWidth, headerHeight)
-    ctx.fillStyle = '#1E405E'; ctx.font = 'bold 25px "Noto Sans CJK SC", "Hiragino Sans GB", sans-serif'; ctx.fillText(DAY_NAMES[dayIndex], x + 16, titleHeight + 30)
-    ctx.font = '21px "Noto Sans CJK SC", "Hiragino Sans GB", sans-serif'; ctx.fillStyle = '#557087'; ctx.fillText(date.slice(5).replace('-', '/'), x + 16, titleHeight + 60)
+    ctx.fillStyle = '#1E405E'; ctx.font = `bold 25px ${family}`; ctx.fillText(DAY_NAMES[dayIndex], x + 16, titleHeight + 30)
+    ctx.font = `21px ${family}`; ctx.fillStyle = '#557087'; ctx.fillText(date.slice(5).replace('-', '/'), x + 16, titleHeight + 60)
   }
 
   // 每日背景：工作日白色、周末浅灰；空档自然留白
@@ -113,7 +145,7 @@ export function createWeeklyScheduleImage(courses, start, title = '本周课程�
     const hour = Math.floor(minutes / 60); const mm = minutes % 60
     if (isHour || minutes === dayStart || minutes === dayEnd) {
       const label = `${String(hour).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
-      ctx.textAlign = 'right'; ctx.font = '20px "Noto Sans CJK SC", "Hiragino Sans GB", sans-serif'; ctx.fillStyle = '#7C92A6'
+      ctx.textAlign = 'right'; ctx.font = `20px ${family}`; ctx.fillStyle = '#7C92A6'
       ctx.fillText(label, gridLeft - 14, y + 7)
       ctx.textAlign = 'left'
     }
@@ -150,10 +182,10 @@ export function createWeeklyScheduleImage(courses, start, title = '本周课程�
       ctx.strokeStyle = color.edge; ctx.lineWidth = 1.5; ctx.strokeRect(x + .5, y + .5, blockWidth - 1, blockHeight - 1)
       const textX = x + edgeWidth + 9; const maxTextWidth = blockWidth - edgeWidth - 18
       let baseline = y + 27
-      ctx.font = 'bold 24px "Noto Sans CJK SC", "Hiragino Sans GB", sans-serif'
+      ctx.font = `bold 24px ${family}`
       const nameLines = wrapText(ctx, `${item.sourceDate ? '[调休] ' : ''}${item.course_name || '未提供课程名称'}`, maxTextWidth)
       for (const line of nameLines) { if (baseline > y + blockHeight - 4) break; ctx.fillStyle = color.title; ctx.fillText(line, textX, baseline); baseline += 26 }
-      ctx.font = '21px "Noto Sans CJK SC", "Hiragino Sans GB", sans-serif'
+      ctx.font = `21px ${family}`
       for (const detail of [`${item.start_time || '—'}-${item.end_time || '—'}`, `地点：${item.room_name || '—'}`, `教师：${item.teacher_name || '—'}`]) {
         for (const line of wrapText(ctx, detail, maxTextWidth)) {
           if (baseline > y + blockHeight - 4) break
